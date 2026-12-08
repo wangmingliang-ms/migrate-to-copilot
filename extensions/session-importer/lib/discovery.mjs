@@ -700,28 +700,57 @@ async function hydrateClaude(item) {
     };
 }
 
+async function readHeadOnly(filePath, size, maxBytes = 64 * 1024) {
+    const handle = await open(filePath, "r");
+    try {
+        const len = Math.min(size, maxBytes);
+        const buf = Buffer.allocUnsafe(len);
+        const { bytesRead } = await handle.read(buf, 0, len, 0);
+        return buf.subarray(0, bytesRead).toString("utf8");
+    } finally {
+        await handle.close();
+    }
+}
+
 async function hydrateCopilot(item) {
     const { meta, clientName, source, sourceLabel, cwd, repository, ws, updatedAtMs } = await readCopilotLightMeta(item);
     let title = meta.name || meta.summary || "";
     let model = "";
+    let fallbackModel = "";
 
-    if (!title) {
-        try {
-            const { headText } = await readHeadAndTail(item.filePath, item.size);
-            const recs = parseJsonLines(headText, false);
-            for (const rec of recs) {
-                if (!model && rec.type === "session.model_change" && rec.data?.newModel) {
-                    model = rec.data.newModel;
+    try {
+        const headText = await readHeadOnly(item.filePath, item.size, title ? 64 * 1024 : HEAD_BYTES);
+        const recs = parseJsonLines(headText, false);
+        for (const rec of recs) {
+            const data = rec.data && typeof rec.data === "object" ? rec.data : null;
+            if (data) {
+                const concrete =
+                    (rec.type === "assistant.message" && data.model) ||
+                    (rec.type === "session.tool_baseline" && data.model) ||
+                    (rec.type === "session.usage_record" && data.model) ||
+                    (rec.type === "session.model_change" && data.newModel && data.newModel !== "auto" ? data.newModel : "") ||
+                    (rec.type === "session.start" && data.selectedModel && data.selectedModel !== "auto" ? data.selectedModel : "");
+                if (!model && typeof concrete === "string" && concrete) {
+                    model = concrete;
                 }
-                if (!title && rec.type === "user.message" && typeof rec.data?.content === "string") {
-                    const candidate = cleanTitle(rec.data.content, "");
+                if (!fallbackModel) {
+                    const fb =
+                        (rec.type === "session.model_change" && data.newModel) ||
+                        (rec.type === "session.start" && data.selectedModel) ||
+                        "";
+                    if (typeof fb === "string" && fb) fallbackModel = fb;
+                }
+                if (!title && rec.type === "user.message" && typeof data.content === "string") {
+                    const candidate = cleanTitle(data.content, "");
                     if (candidate) title = candidate;
                 }
             }
-        } catch {
-            // Ignore head read error.
+            if (title && model) break;
         }
+    } catch {
+        // Ignore head read error.
     }
+    if (!model && fallbackModel) model = fallbackModel;
 
     const sessionId = meta.id || item.id;
     return {
