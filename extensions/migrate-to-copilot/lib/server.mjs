@@ -1,29 +1,25 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import { renderUiHtml } from "./ui.mjs";
+import { getExtraSessionRoots } from "./providers/extra.mjs";
 
-const ALLOWED_SESSION_ROOTS = [
+const CORE_SESSION_ROOTS = [
     resolve(homedir(), ".codex", "sessions"),
     resolve(homedir(), ".claude", "projects"),
     resolve(homedir(), ".copilot", "session-state"),
-    resolve(homedir(), ".gemini", "tmp"),
-    resolve(homedir(), ".gemini", "antigravity", "brain"),
-    resolve(process.env.CODEBUDDY_CONFIG_DIR || resolve(homedir(), ".codebuddy"), "projects"),
-    resolve(homedir(), ".local", "share", "opencode", "storage"),
-    ...(process.env.LOCALAPPDATA ? [resolve(process.env.LOCALAPPDATA, "opencode", "storage")] : []),
-    ...(process.env.APPDATA ? [
-        resolve(process.env.APPDATA, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
-        resolve(process.env.APPDATA, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
-    ] : []),
-    resolve(homedir(), "Library", "Application Support", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
-    resolve(homedir(), "Library", "Application Support", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
-    resolve(homedir(), ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
-    resolve(homedir(), ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
 ];
+
+function getAllowedRoots() {
+    const extra = getExtraSessionRoots();
+    return {
+        deleteRoots: [...CORE_SESSION_ROOTS, ...extra.deleteRoots],
+        revealRoots: [...CORE_SESSION_ROOTS, ...extra.revealRoots],
+    };
+}
 
 function isPidAlive(pid) {
     if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -35,7 +31,7 @@ function isPidAlive(pid) {
     }
 }
 
-async function isUnderAllowedRootReal(targetPath) {
+async function isUnderAllowedRootReal(targetPath, allowedRoots = getAllowedRoots().deleteRoots) {
     if (typeof targetPath !== "string" || !targetPath) return false;
     let realTarget;
     try {
@@ -47,7 +43,7 @@ async function isUnderAllowedRootReal(targetPath) {
         return false;
     }
     const normTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
-    for (const root of ALLOWED_SESSION_ROOTS) {
+    for (const root of allowedRoots) {
         let realRoot;
         try {
             realRoot = await realpath(root);
@@ -101,7 +97,7 @@ function spawnAndObserve(cmd, args, { label, timeoutMs = 1500 }) {
 }
 
 export async function revealInFileExplorer(filePath) {
-    if (!(await isUnderAllowedRootReal(filePath))) {
+    if (!(await isUnderAllowedRootReal(filePath, getAllowedRoots().revealRoots))) {
         const err = new Error("Path does not exist or is outside allowed session directories.");
         err.statusCode = 400;
         throw err;
@@ -136,21 +132,7 @@ async function assertCopilotDirNotInUse(dirPath) {
     }
 }
 
-export async function deleteSessionFiles(sessionMeta) {
-    if (sessionMeta?.deletable === false) {
-        const err = new Error("Deleting SQLite-backed sessions (such as Cursor or Kiro) is not supported to protect their database.");
-        err.statusCode = 400;
-        throw err;
-    }
-    const filePath = sessionMeta?.filePath;
-    if (typeof filePath !== "string" || !filePath) {
-        const err = new Error("Missing session file path.");
-        err.statusCode = 400;
-        throw err;
-    }
-    const isCopilotDir = typeof sessionMeta.source === "string" && sessionMeta.source.startsWith("copilot-");
-    const target = isCopilotDir ? dirname(resolve(filePath)) : resolve(filePath);
-
+async function assertDeletableTarget(target, deleteRoots) {
     let st;
     try {
         st = await lstat(target);
@@ -167,15 +149,50 @@ export async function deleteSessionFiles(sessionMeta) {
         err.statusCode = 400;
         throw err;
     }
-    if (!(await isUnderAllowedRootReal(target))) {
+    if (!(await isUnderAllowedRootReal(target, deleteRoots))) {
         const err = new Error("Refusing to delete path outside allowed session directories.");
         err.statusCode = 400;
         throw err;
     }
+}
+
+export async function deleteSessionFiles(sessionMeta, { allowedDeleteRoots } = {}) {
+    if (sessionMeta?.deletable === false) {
+        const err = new Error("Deleting SQLite-backed sessions (such as Cursor, Kiro, or OpenCode DB) is not supported to protect their database.");
+        err.statusCode = 400;
+        throw err;
+    }
+    const filePath = sessionMeta?.filePath;
+    if (typeof filePath !== "string" || !filePath) {
+        const err = new Error("Missing session file path.");
+        err.statusCode = 400;
+        throw err;
+    }
+    const deleteRoots = allowedDeleteRoots || getAllowedRoots().deleteRoots;
+    const isCopilotDir = typeof sessionMeta.source === "string" && sessionMeta.source.startsWith("copilot-");
+    const target = isCopilotDir ? dirname(resolve(filePath)) : resolve(filePath);
+
+    await assertDeletableTarget(target, deleteRoots);
     if (isCopilotDir) {
         await assertCopilotDirNotInUse(target);
     }
     await rm(target, { recursive: isCopilotDir, force: false });
+
+    // Antigravity stores both transcript_full.jsonl and transcript.jsonl in the same brain/<uuid>/ folder.
+    // Remove the sibling transcript file too so the deleted session does not reappear on refresh.
+    if (sessionMeta.source === "antigravity") {
+        const brainDir = dirname(target);
+        for (const siblingName of ["transcript_full.jsonl", "transcript.jsonl"]) {
+            const siblingPath = join(brainDir, siblingName);
+            if (siblingPath === target) continue;
+            try {
+                await assertDeletableTarget(siblingPath, deleteRoots);
+                await rm(siblingPath, { recursive: false, force: false });
+            } catch (err) {
+                if (err?.statusCode !== 404) throw err;
+            }
+        }
+    }
     return { deletedPath: target };
 }
 

@@ -560,6 +560,17 @@ function startBackgroundCounts(entries, snapshotId, imported = {}) {
     });
 }
 
+function compareCatalogEntries(a, b) {
+    return (b.mtimeMs - a.mtimeMs)
+        || a.filePath.localeCompare(b.filePath)
+        || (a.id || "").localeCompare(b.id || "")
+        || a.kind.localeCompare(b.kind);
+}
+
+function entryCacheKey(item) {
+    return `${item.kind}:${item.id || ""}:${item.filePath}:${item.mtimeMs}:${item.size}:${item.yamlMtimeMs || 0}`;
+}
+
 async function getCatalog(force = false, requestedSnapshotId = 0, imported = {}) {
     if (!force && requestedSnapshotId && snapshots.has(requestedSnapshotId)) {
         return { snapshotId: requestedSnapshotId, ...snapshots.get(requestedSnapshotId) };
@@ -576,7 +587,7 @@ async function getCatalog(force = false, requestedSnapshotId = 0, imported = {})
         indexAllExtraProviders(),
     ]);
     const entries = [...codex, ...claude, ...copilot, ...extra];
-    entries.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.filePath.localeCompare(b.filePath));
+    entries.sort(compareCatalogEntries);
 
     const snapshotId = ++snapshotSeq;
     catalogCache = { snapshotId, at: now, entries, warnings };
@@ -805,7 +816,7 @@ async function hydrateCopilot(item) {
 }
 
 async function hydrateEntry(item) {
-    const cacheKey = `${item.filePath}:${item.mtimeMs}:${item.size}:${item.yamlMtimeMs || 0}`;
+    const cacheKey = entryCacheKey(item);
     if (hydratedCache.has(cacheKey)) return hydratedCache.get(cacheKey);
 
     let result = null;
@@ -977,30 +988,50 @@ export async function getSessionPage({
     };
 }
 
-export async function findSessionByKey(key, { currentSessionId = "", filePath = "" } = {}) {
+export async function findSessionInEntries(entries, hydrateFn, key, { currentSessionId = "", filePath = "" } = {}) {
     const colon = key.indexOf(":");
     const source = colon > 0 ? key.slice(0, colon) : "all";
-    const catalog = await getCatalog(false);
+    const expectedId = colon > 0 ? key.slice(colon + 1) : "";
 
-    // If caller supplied an exact filePath (from the displayed row), match that exact entry first so duplicate IDs never cross-target.
+    // If caller supplied a filePath (from the displayed row), narrow to entries at that path.
+    // Multiple sessions can share a single SQLite DB filePath (Cursor, Kiro, OpenCode), so match by id first then hydrate candidates.
     if (filePath) {
         const normTarget = process.platform === "win32" ? filePath.toLowerCase() : filePath;
-        const exact = catalog.entries.find((e) => (process.platform === "win32" ? e.filePath.toLowerCase() : e.filePath) === normTarget);
-        if (!exact) return null;
-        const s = await hydrateEntry(exact);
-        if (!s || s.key !== key) return null;
-        return { ...s, isCurrent: Boolean(currentSessionId && s.sessionId === currentSessionId) };
+        const pathMatches = entries.filter((e) =>
+            matchesSourceFast(e.kind, source) &&
+            (process.platform === "win32" ? e.filePath.toLowerCase() : e.filePath) === normTarget
+        );
+        if (!pathMatches.length) return null;
+        const prioritized = expectedId
+            ? [
+                ...pathMatches.filter((e) => e.id === expectedId),
+                ...pathMatches.filter((e) => e.id !== expectedId),
+            ]
+            : pathMatches;
+        for (const candidate of prioritized) {
+            const s = await hydrateFn(candidate);
+            if (s && s.key === key) {
+                return { ...s, isCurrent: Boolean(currentSessionId && s.sessionId === currentSessionId) };
+            }
+        }
+        return null;
     }
 
     // Otherwise resolve in strict catalog order (identical to pagination order) so the authoritative representative always matches the list.
-    for (const entry of catalog.entries) {
+    for (const entry of entries) {
         if (!matchesSourceFast(entry.kind, source)) continue;
-        const s = await hydrateEntry(entry);
+        if (expectedId && entry.id && entry.id !== expectedId) continue;
+        const s = await hydrateFn(entry);
         if (s && s.key === key) {
             return { ...s, isCurrent: Boolean(currentSessionId && s.sessionId === currentSessionId) };
         }
     }
     return null;
+}
+
+export async function findSessionByKey(key, { currentSessionId = "", filePath = "" } = {}) {
+    const catalog = await getCatalog(false);
+    return findSessionInEntries(catalog.entries, hydrateEntry, key, { currentSessionId, filePath });
 }
 
 export async function listSessionsForAction({ source = "all", limit = 50, currentSessionId = "", imported = {} } = {}) {

@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { makeSessionKey } from "../state.mjs";
 
 export const EXTRA_PROVIDER_IDS = [
@@ -18,12 +19,31 @@ export const EXTRA_PROVIDER_IDS = [
     "roo-code",
 ];
 
+const SQLITE_BUSY_TIMEOUT_MS = 2000;
+
 let sqlitePromise = null;
 async function getDatabaseSync() {
     if (!sqlitePromise) {
         sqlitePromise = import("node:sqlite").then((m) => m.DatabaseSync).catch(() => null);
     }
     return sqlitePromise;
+}
+
+async function openReadOnlySqlite(dbPath, timeout = SQLITE_BUSY_TIMEOUT_MS) {
+    const DatabaseSync = await getDatabaseSync();
+    if (!DatabaseSync) return null;
+    return new DatabaseSync(dbPath, { open: true, readOnly: true, timeout });
+}
+
+export function uriToLocalPath(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "";
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("file:")) return trimmed;
+    try {
+        return fileURLToPath(trimmed);
+    } catch {
+        return "";
+    }
 }
 
 function cleanText(raw, fallback = "Untitled session") {
@@ -481,13 +501,12 @@ function getOpenCodeDbPath() {
 
 async function indexOpenCodeSqlite(dbPath = getOpenCodeDbPath()) {
     if (!dbPath || !existsSync(dbPath)) return [];
-    const DatabaseSync = await getDatabaseSync();
-    if (!DatabaseSync) return [];
 
     const out = [];
     let db;
     try {
-        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        db = await openReadOnlySqlite(dbPath);
+        if (!db) return [];
         const rows = db.prepare("SELECT id, directory, title, time_created, time_updated, time_archived FROM session WHERE time_archived IS NULL").all();
         for (const row of rows) {
             const mtimeMs = Number(row.time_updated) || Number(row.time_created) || Date.now();
@@ -515,6 +534,7 @@ async function indexOpenCodeSqlite(dbPath = getOpenCodeDbPath()) {
 async function indexOpenCode(storageRoot = getOpenCodeStorageRoot(), dbPath = getOpenCodeDbPath()) {
     const out = [];
     const sqliteItems = await indexOpenCodeSqlite(dbPath);
+    const sqliteIds = new Set(sqliteItems.map((i) => i.id));
     out.push(...sqliteItems);
 
     const sessRoot = join(storageRoot, "session");
@@ -536,10 +556,12 @@ async function indexOpenCode(storageRoot = getOpenCodeStorageRoot(), dbPath = ge
         }
         for (const f of files) {
             if (!f.isFile() || !f.name.endsWith(".json")) continue;
+            const sessionId = basename(f.name, ".json");
+            if (sqliteIds.has(sessionId)) continue;
             const filePath = join(projPath, f.name);
             try {
                 const st = await stat(filePath);
-                if (st.size > 0) out.push({ kind: "opencode", isSqlite: false, storageRoot, filePath, size: st.size, mtimeMs: st.mtimeMs });
+                if (st.size > 0) out.push({ kind: "opencode", isSqlite: false, id: sessionId, storageRoot, filePath, size: st.size, mtimeMs: st.mtimeMs });
             } catch {
                 // skip
             }
@@ -646,9 +668,8 @@ function emitOpenCodeMessage(msgId, msg, parts, rawEvents) {
 async function convertOpenCode(session) {
     const rawEvents = [];
     if (session.isSqlite || (session.dbPath && session.dbPath.endsWith(".db"))) {
-        const DatabaseSync = await getDatabaseSync();
-        if (!DatabaseSync) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
-        const db = new DatabaseSync(session.dbPath || session.filePath, { open: true, readOnly: true });
+        const db = await openReadOnlySqlite(session.dbPath || session.filePath);
+        if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
         try {
             const msgRows = db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC").all(session.sessionId);
             const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY time_created ASC, id ASC");
@@ -827,13 +848,12 @@ async function convertAnthropicMessagesJson(session) {
 async function indexCursor(cursorUserDir = getAppConfigBase("Cursor")) {
     const dbPath = join(cursorUserDir, "globalStorage", "state.vscdb");
     if (!existsSync(dbPath)) return [];
-    const DatabaseSync = await getDatabaseSync();
-    if (!DatabaseSync) return [];
 
     const out = [];
     let db;
     try {
-        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        db = await openReadOnlySqlite(dbPath);
+        if (!db) return [];
         const rows = db.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'").all();
         for (const row of rows) {
             try {
@@ -849,7 +869,7 @@ async function indexCursor(cursorUserDir = getAppConfigBase("Cursor")) {
                     dbPath,
                     filePath: dbPath,
                     title: cleanText(data.name || composerId, composerId),
-                    cwd: data.workspaceUri ? data.workspaceUri.replace(/^file:\/\/\/?/, "") : "",
+                    cwd: uriToLocalPath(data.workspaceUri),
                     model: data.modelConfig?.modelName || "",
                     size: Buffer.byteLength(row.value, "utf8"),
                     createdAt: data.createdAt ? new Date(data.createdAt).toISOString() : new Date(mtimeMs).toISOString(),
@@ -890,11 +910,10 @@ async function hydrateCursor(item) {
 }
 
 async function convertCursor(session) {
-    const DatabaseSync = await getDatabaseSync();
-    if (!DatabaseSync) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
     const rawEvents = [];
     const dbPath = session.dbPath || session.filePath;
-    const db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    const db = await openReadOnlySqlite(dbPath);
+    if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
     try {
         const headerRow = db.prepare("SELECT value FROM cursorDiskKV WHERE key = ?").get(`composerData:${session.sessionId}`);
         if (!headerRow) return { rawEvents, skippedLines: 0 };
@@ -955,13 +974,12 @@ function getKiroDbPath() {
 
 async function indexKiro(dbPath = getKiroDbPath()) {
     if (!dbPath || !existsSync(dbPath)) return [];
-    const DatabaseSync = await getDatabaseSync();
-    if (!DatabaseSync) return [];
 
     const out = [];
     let db;
     try {
-        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        db = await openReadOnlySqlite(dbPath);
+        if (!db) return [];
         const rows = db.prepare("SELECT key, conversation_id, value, created_at, updated_at FROM conversations_v2").all();
         for (const row of rows) {
             try {
@@ -1021,10 +1039,9 @@ async function hydrateKiro(item) {
 }
 
 async function convertKiro(session) {
-    const DatabaseSync = await getDatabaseSync();
-    if (!DatabaseSync) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
     const rawEvents = [];
-    const db = new DatabaseSync(session.dbPath || session.filePath, { open: true, readOnly: true });
+    const db = await openReadOnlySqlite(session.dbPath || session.filePath);
+    if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
     try {
         const row = db.prepare("SELECT value FROM conversations_v2 WHERE conversation_id = ?").get(session.sessionId);
         if (!row) return { rawEvents, skippedLines: 0 };
@@ -1079,6 +1096,36 @@ async function convertKiro(session) {
 // ---------------------------------------------------------------------------
 // Unified Extra Provider Registry API
 // ---------------------------------------------------------------------------
+export function getExtraSessionRoots() {
+    const deleteRoots = [
+        resolve(homedir(), ".gemini", "tmp"),
+        resolve(homedir(), ".gemini", "antigravity", "brain"),
+        resolve(process.env.CODEBUDDY_CONFIG_DIR || resolve(homedir(), ".codebuddy"), "projects"),
+        ...getOpenCodeDataDirs().map((d) => resolve(d, "storage")),
+        ...(process.env.APPDATA ? [
+            resolve(process.env.APPDATA, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
+            resolve(process.env.APPDATA, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
+        ] : []),
+        resolve(homedir(), "Library", "Application Support", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
+        resolve(homedir(), "Library", "Application Support", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
+        resolve(homedir(), ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
+        resolve(homedir(), ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
+    ];
+
+    const revealOnlyRoots = [
+        resolve(getAppConfigBase("Cursor"), "globalStorage"),
+        ...getOpenCodeDataDirs().map((d) => resolve(d)),
+        resolve(homedir(), ".local", "share", "kiro-cli"),
+        ...(process.env.LOCALAPPDATA ? [resolve(process.env.LOCALAPPDATA, "kiro-cli")] : []),
+        resolve(homedir(), ".kiro"),
+    ];
+
+    return {
+        deleteRoots: [...new Set(deleteRoots)],
+        revealRoots: [...new Set([...deleteRoots, ...revealOnlyRoots])],
+    };
+}
+
 export async function indexAllExtraProviders() {
     const [gemini, antigravity, codebuddy, opencode, cline, roo, cursor, kiro] = await Promise.all([
         indexGemini(),

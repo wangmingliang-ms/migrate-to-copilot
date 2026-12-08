@@ -457,7 +457,7 @@ export function renderUiHtml(apiToken = "") {
   <button class="ctx-item" data-act="copy-path">Copy File Path</button>
   <button class="ctx-item" data-act="reveal-file">Open in File Explorer</button>
   <div class="ctx-sep"></div>
-  <button class="ctx-item danger" data-act="delete">Delete Session…</button>
+  <button class="ctx-item danger" data-act="delete" id="ctxDelete">Delete Session…</button>
 </div>
 
 <div class="modal-backdrop" id="deleteModal">
@@ -895,7 +895,7 @@ function renderBulkBar() {
     : esc(checked.length + " selected");
 
   const importable = checked.filter((s) => !isNativeCopilotSource(s.source));
-  const deletable = checked.filter((s) => !s.isCurrent);
+  const deletable = checked.filter(canDeleteSession);
   $("bulkImportBtn").textContent = importable.length ? ("Import (" + importable.length + ")") : "Import";
   $("bulkImportBtn").disabled = state.bulkBusy || importable.length === 0;
   $("bulkCopyIdsBtn").disabled = state.bulkBusy;
@@ -1390,10 +1390,18 @@ async function revealFile(filePath) {
   }
 }
 
+function canDeleteSession(s) {
+  return Boolean(s && !s.isCurrent && s.deletable !== false);
+}
+
 let pendingDeleteSessions = [];
 function promptDeleteSessions(list) {
-  const deletable = list.filter((s) => !s.isCurrent);
-  if (!deletable.length) { toast("Cannot delete the currently active session.", "err"); return; }
+  const deletable = list.filter(canDeleteSession);
+  if (!deletable.length) {
+    const hasNonDeletable = list.some((s) => s && s.deletable === false);
+    toast(hasNonDeletable ? "SQLite-backed sessions cannot be deleted from disk." : "Cannot delete the currently active session.", "err");
+    return;
+  }
   pendingDeleteSessions = deletable;
   if (deletable.length === 1) {
     $("deleteModalDesc").textContent = 'Permanently delete "' + deletable[0].title + '" from local disk? This cannot be undone.';
@@ -1600,6 +1608,7 @@ $("listPane").addEventListener("contextmenu", (e) => {
   const imp = state.imported[s.key];
   const openId = isNativeCopilotSource(s.source) ? s.sessionId : (imp?.targetSessionId || "");
   $("ctxOpenApp").style.display = openId && isSafeSessionId(openId) ? "flex" : "none";
+  $("ctxDelete").style.display = canDeleteSession(s) ? "flex" : "none";
   ctxMenu.style.left = Math.min(e.clientX, window.innerWidth - 220) + "px";
   ctxMenu.style.top = Math.min(e.clientY, window.innerHeight - 260) + "px";
   ctxMenu.classList.add("open");

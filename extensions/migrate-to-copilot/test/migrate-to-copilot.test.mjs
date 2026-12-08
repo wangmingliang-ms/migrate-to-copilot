@@ -5,12 +5,12 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { paginateEntries, parseSimpleYaml, classifyCopilotClient, stripWindowsExtendedPrefix, resolveCanonicalWorkspace } from "../lib/discovery.mjs";
+import { paginateEntries, findSessionInEntries, parseSimpleYaml, classifyCopilotClient, stripWindowsExtendedPrefix, resolveCanonicalWorkspace } from "../lib/discovery.mjs";
 import { loadImportState, recordImport, isSafeSessionId } from "../lib/state.mjs";
 import { convertSessionToImportEvents, previewSession } from "../lib/converters.mjs";
 import { startCanvasServer, deleteSessionFiles } from "../lib/server.mjs";
 import { renderUiHtml } from "../lib/ui.mjs";
-import { extraProviderAdapters } from "../lib/providers/extra.mjs";
+import { extraProviderAdapters, uriToLocalPath, getExtraSessionRoots } from "../lib/providers/extra.mjs";
 
 test("paginateEntries does not skip sessions when page fills mid-batch", async () => {
     const total = 56;
@@ -350,3 +350,79 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
         await rm(dir, { recursive: true, force: true });
     }
 });
+
+test("findSessionInEntries resolves non-newest SQLite sessions sharing the same filePath", async () => {
+    const sharedDb = "/fake/Cursor/User/globalStorage/state.vscdb";
+    const entries = [
+        { kind: "cursor", id: "comp-newest", filePath: sharedDb, mtimeMs: 3000, size: 100 },
+        { kind: "cursor", id: "comp-older", filePath: sharedDb, mtimeMs: 2000, size: 100 },
+        { kind: "cursor", id: "comp-oldest", filePath: sharedDb, mtimeMs: 1000, size: 100 },
+    ];
+    let hydratedCount = 0;
+    const hydrate = async (e) => {
+        hydratedCount += 1;
+        return { key: `cursor:${e.id}`, source: "cursor", sessionId: e.id, filePath: e.filePath };
+    };
+
+    const found = await findSessionInEntries(entries, hydrate, "cursor:comp-oldest", { filePath: sharedDb });
+    assert.equal(found?.sessionId, "comp-oldest");
+    assert.equal(hydratedCount, 1, "should prioritize matching entry.id in O(1)");
+});
+
+test("uriToLocalPath decodes file URIs cleanly on Windows and POSIX", () => {
+    if (process.platform === "win32") {
+        assert.equal(uriToLocalPath("file:///c%3A/Users/alice/my%20repo"), "c:\\Users\\alice\\my repo");
+    } else {
+        assert.equal(uriToLocalPath("file:///Users/alice/my%20repo"), "/Users/alice/my repo");
+    }
+    assert.equal(uriToLocalPath("/plain/path"), "/plain/path");
+    assert.equal(uriToLocalPath(""), "");
+});
+
+test("OpenCode deduplicates SQLite + legacy JSON and Antigravity deletion removes sibling transcript", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { existsSync } = await import("node:fs");
+    const dir = await mkdtemp(join(tmpdir(), "mtc-design-"));
+    try {
+        // OpenCode dual-store dedup: same session ID in both opencode.db and legacy storage/
+        const ocStorage = join(dir, "opencode", "storage");
+        await mkdir(join(ocStorage, "session", "proj1"), { recursive: true });
+        await writeFile(join(ocStorage, "session", "proj1", "oc-dup.json"), JSON.stringify({ id: "oc-dup", title: "Legacy copy" }));
+        await writeFile(join(ocStorage, "session", "proj1", "oc-only-json.json"), JSON.stringify({ id: "oc-only-json", title: "JSON only" }));
+
+        const ocDbPath = join(dir, "opencode", "opencode.db");
+        const ocDb = new DatabaseSync(ocDbPath);
+        ocDb.exec("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)");
+        ocDb.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL)").run("oc-dup", "/repo", "SQLite copy", 1700000000000, 1700000002000);
+        ocDb.close();
+
+        const ocItems = await extraProviderAdapters.indexOpenCode(ocStorage, ocDbPath);
+        assert.equal(ocItems.length, 2);
+        assert.equal(ocItems.filter((i) => i.id === "oc-dup").length, 1);
+        assert.equal(ocItems.find((i) => i.id === "oc-dup")?.isSqlite, true);
+
+        // Antigravity deletion cleans up both transcript_full.jsonl and transcript.jsonl
+        const agRoot = join(dir, "antigravity-brain");
+        const agSess = join(agRoot, "uuid-123");
+        await mkdir(agSess, { recursive: true });
+        const fullPath = join(agSess, "transcript_full.jsonl");
+        const compactPath = join(agSess, "transcript.jsonl");
+        await writeFile(fullPath, '{"role":"user","content":"hi"}\n');
+        await writeFile(compactPath, '{"role":"user","content":"hi"}\n');
+
+        await deleteSessionFiles(
+            { source: "antigravity", filePath: fullPath, deletable: true },
+            { allowedDeleteRoots: [agRoot] }
+        );
+        assert.equal(existsSync(fullPath), false);
+        assert.equal(existsSync(compactPath), false);
+
+        // Extra roots keep SQLite DBs revealable without adding them to deleteRoots
+        const roots = getExtraSessionRoots();
+        assert.ok(roots.revealRoots.some((r) => r.toLowerCase().includes("cursor")));
+        assert.equal(roots.deleteRoots.some((r) => r.toLowerCase().includes("cursor")), false);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
