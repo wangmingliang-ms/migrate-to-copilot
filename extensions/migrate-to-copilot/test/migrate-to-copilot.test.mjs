@@ -539,6 +539,23 @@ test("Codex long overlap (>64 stable-ID events) deduplicates cleanly and skips m
         const curConv = await convertSessionToImportEvents(curMeta);
         assert.equal(curConv.events.length, 2);
         assert.equal(curConv.skippedLines, 1);
+
+        // OpenCode SQLite with a valid JSON null message row skips it cleanly and converts the remaining valid message
+        const ocDbPath = join(dir, "oc-null.db");
+        const ocDb = new DatabaseSync(ocDbPath);
+        ocDb.exec("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)");
+        ocDb.exec("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)");
+        ocDb.exec("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT)");
+        ocDb.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL)").run("s-null", "/proj", "Null row", 1700000000000, 1700000001000);
+        ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("m-null", "s-null", 1700000000001, "null");
+        ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("m-ok", "s-null", 1700000000002, JSON.stringify({ role: "user" }));
+        ocDb.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p-ok", "m-ok", "s-null", 1700000000003, JSON.stringify({ type: "text", text: "Survived null" }));
+        ocDb.close();
+        const ocItems = await opencode.index({ storageRoot: join(dir, "missing-oc"), dbPath: ocDbPath });
+        const ocMeta = await opencode.hydrate(ocItems[0]);
+        const ocConv = await convertSessionToImportEvents(ocMeta);
+        assert.equal(ocConv.events.length, 1);
+        assert.equal(ocConv.skippedLines, 1);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -548,9 +565,8 @@ test("renderUiHtml includes accessible modal dialogs, session checkbox labels, a
     const html = renderUiHtml("test-token-123");
     assert.ok(html.includes('aria-label="Select session: '));
     assert.ok(html.includes('role="dialog" aria-modal="true"'));
-    assert.ok(html.includes('openModalDialog("importModal", "importModalOpenBtn")'));
+    assert.ok(html.includes('openModalDialog("importModal", "importModalOpenBtn"'));
     assert.ok(html.includes('id="optMultiSelect"'), "View menu should expose opt-in Multi-select mode toggle");
     assert.ok(html.includes('multiSelectMode: false'), "Multi-select mode must be off by default");
     assert.ok(html.includes('if (state.multiSelectMode && row'), "Row click should only select in multi-select mode");
 });
-

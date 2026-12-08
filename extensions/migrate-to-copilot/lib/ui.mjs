@@ -713,7 +713,10 @@ function scheduleCountsPoll() {
           return;
         }
         // If our snapshot was evicted from the server, do not mix the replacement snapshot's counts into this old list.
-        if (data.evicted) return;
+        if (data.evicted) {
+          if (state.bulkBusy) state.needsReloadAfterBusy = true;
+          return;
+        }
       }
       if (data.counts) state.sourceCounts = data.counts;
       if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
@@ -1169,7 +1172,7 @@ function closeModalDialog(modalId) {
   const removed = idx >= 0 ? openModalStack.splice(idx, 1)[0] : null;
   if (modalId === "importModal" && importResultQueue.length > 0) {
     const next = importResultQueue.shift();
-    renderImportModalNow(next.sourceSession, next.data, next.focusMeta);
+    renderImportPayloadNow(next);
     return;
   }
   if (openModalStack.length > 0) {
@@ -1183,23 +1186,31 @@ function closeModalDialog(modalId) {
   }
 }
 
-function renderImportModalNow(sourceSession, data, focusMeta = {}) {
+function renderImportPayloadNow({ desc, meta, data, focusMeta = {} }) {
   lastImportResult = data;
-  const warnText = Array.isArray(data.warnings) && data.warnings.length
-    ? " Note: " + data.warnings.join(" ")
-    : "";
-  $("importModalDesc").textContent =
-    "Imported " + data.summary.totalEvents + " events (" + data.summary.userMessages + " user, " + data.summary.assistantMessages + " assistant, " + data.summary.toolCalls + " tool calls) from " + sourceSession.sourceLabel + "." + warnText;
-  $("importModalMeta").textContent = "Session ID: " + data.newSessionId + "\\nDeep Link: " + data.deepLink;
+  $("importModalDesc").textContent = desc;
+  $("importModalMeta").textContent = meta;
   openModalDialog("importModal", "importModalOpenBtn", focusMeta);
 }
 
-function showImportModal(sourceSession, data, focusMeta = {}) {
+function enqueueImportModal(payload) {
   if ($("importModal").classList.contains("open")) {
-    importResultQueue.push({ sourceSession, data, focusMeta });
+    importResultQueue.push(payload);
     return;
   }
-  renderImportModalNow(sourceSession, data, focusMeta);
+  renderImportPayloadNow(payload);
+}
+
+function showImportModal(sourceSession, data, focusMeta = {}) {
+  const warnText = Array.isArray(data.warnings) && data.warnings.length
+    ? " Note: " + data.warnings.join(" ")
+    : "";
+  enqueueImportModal({
+    desc: "Imported " + data.summary.totalEvents + " events (" + data.summary.userMessages + " user, " + data.summary.assistantMessages + " assistant, " + data.summary.toolCalls + " tool calls) from " + sourceSession.sourceLabel + "." + warnText,
+    meta: "Session ID: " + data.newSessionId + "\\nDeep Link: " + data.deepLink,
+    data,
+    focusMeta,
+  });
 }
 
 async function runImport(key, overrideOpts = null) {
@@ -1374,9 +1385,10 @@ $("importModalCloseBtn").addEventListener("click", () => closeModalDialog("impor
 $("importModal").addEventListener("click", (e) => { if (e.target === $("importModal")) closeModalDialog("importModal"); });
 $("importModalCopyBtn").addEventListener("click", () => lastImportResult && copyText(lastImportResult.resumeCommand, "Copied CLI Cmd"));
 $("importModalOpenBtn").addEventListener("click", () => {
-  if (!lastImportResult) return;
+  const deepLink = lastImportResult?.deepLink;
+  if (!deepLink) return;
   closeModalDialog("importModal");
-  openInCopilotApp(lastImportResult.deepLink);
+  openInCopilotApp(deepLink);
 });
 $("detailMeta").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-copy-id]");
@@ -1584,8 +1596,9 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
   }
   state.bulkBusy = false;
   state.bulkProgressText = "";
-  if (hadPartialFailure) {
-    loadSessions({ force: true, append: false });
+  if (hadPartialFailure || state.needsReloadAfterBusy) {
+    state.needsReloadAfterBusy = false;
+    loadSessions({ force: hadPartialFailure, append: false });
   } else if (!visibleSessions().length) {
     renderList();
   } else {
@@ -1696,20 +1709,26 @@ $("bulkImportBtn").addEventListener("click", async () => {
   }
   state.bulkBusy = false;
   state.bulkProgressText = "";
-  if (state.hideImported) renderList();
-  else renderBulkBar();
+  if (state.needsReloadAfterBusy) {
+    state.needsReloadAfterBusy = false;
+    loadSessions({ force: false, append: false });
+  } else if (state.hideImported) {
+    renderList();
+  } else {
+    renderBulkBar();
+  }
   if (succeededItems.length === 1) {
     showImportModal(succeededItems[0].source, succeededItems[0].data);
   } else if (succeededItems.length > 1) {
     const last = succeededItems[succeededItems.length - 1];
-    lastImportResult = last.data;
-    $("importModalDesc").textContent =
-      "Imported " + succeededItems.length + " sessions into new Copilot sessions."
-      + (warningsAll.length ? " Warnings: " + warningsAll.join(" | ") : "");
-    $("importModalMeta").textContent = succeededItems
-      .map((item) => item.source.title.slice(0, 40) + " -> " + item.data.newSessionId + " (" + item.data.resumeCommand + ")")
-      .join("\\n");
-    openModalDialog("importModal", "importModalOpenBtn");
+    enqueueImportModal({
+      desc: "Imported " + succeededItems.length + " sessions into new Copilot sessions."
+        + (warningsAll.length ? " Warnings: " + warningsAll.join(" | ") : ""),
+      meta: succeededItems
+        .map((item) => item.source.title.slice(0, 40) + " -> " + item.data.newSessionId + " (" + item.data.resumeCommand + ")")
+        .join("\\n"),
+      data: last.data,
+    });
   }
   if (warningsAll.length && succeededItems.length <= 1) {
     toast("Import warnings: " + warningsAll.join("; "), "err");

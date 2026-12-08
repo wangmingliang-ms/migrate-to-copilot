@@ -1,6 +1,6 @@
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { makeSessionKey } from "../state.mjs";
 import {
     buildImageBlob,
@@ -222,6 +222,10 @@ async function streamSingleCodexFile(filePath, options, counters, emit, signal) 
     }, counters, signal);
 }
 
+function hashOverlapKey(raw) {
+    return createHash("sha256").update(raw).digest("base64url").slice(0, 22);
+}
+
 function stableOverlapKey(ev) {
     if (ev.type === "tool.execution_start" || ev.type === "tool.execution_complete") {
         return ev.data?.toolCallId ? `${ev.type}:${ev.data.toolCallId}` : "";
@@ -229,17 +233,17 @@ function stableOverlapKey(ev) {
     if (ev._stableId) {
         if (ev.type === "assistant.message") {
             const trIds = Array.isArray(ev.data?.toolRequests) ? ev.data.toolRequests.map((t) => t.toolCallId).join(",") : "";
-            return `a:${ev._stableId}:${trIds}:${ev.data?.content || ""}`;
+            return hashOverlapKey(`a:${ev._stableId}:${trIds}:${ev.data?.content || ""}`);
         }
         if (ev.type === "user.message") {
             const attSig = Array.isArray(ev.data?.attachments) ? ev.data.attachments.map((a) => `${a.mimeType}:${a.data?.length || 0}`).join(",") : "";
-            return `u:${ev._stableId}:${attSig}:${ev.data?.content || ""}`;
+            return hashOverlapKey(`u:${ev._stableId}:${attSig}:${ev.data?.content || ""}`);
         }
     }
     // Without stable record/turn identity, only match non-trivial assistant outputs with turnId; never collapse ambiguous bare user prompts.
     if (ev.type === "assistant.message" && ev.data?.turnId) {
         const trIds = Array.isArray(ev.data?.toolRequests) ? ev.data.toolRequests.map((t) => t.toolCallId).join(",") : "";
-        return `a:${ev.data.turnId}:${trIds}:${ev.data?.content || ""}`;
+        return hashOverlapKey(`a:${ev.data.turnId}:${trIds}:${ev.data?.content || ""}`);
     }
     return "";
 }
@@ -285,7 +289,10 @@ export async function streamEvents(session, options, counters, emit, signal) {
                 if (key && emittedStableKeys.has(key)) return;
                 inLeadingOverlap = false;
             }
-            if (key) segKeys.push(key);
+            if (key) {
+                segKeys.push(key);
+                if (segKeys.length > MAX_SEEN_STABLE_KEYS) segKeys.shift();
+            }
             emit(stripInternalFields(ev));
         }, signal);
         for (const k of segKeys) recordStableKey(k);

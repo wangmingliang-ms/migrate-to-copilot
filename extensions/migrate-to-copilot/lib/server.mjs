@@ -203,8 +203,15 @@ export async function deleteSessionFiles(sessionMeta, { allowedDeleteRoots } = {
     const deletedPaths = [];
     try {
         for (const realFile of verified) {
-            await unlink(realFile);
-            deletedPaths.push(realFile);
+            // Re-verify confinement immediately before each unlink as defense in depth.
+            const recheck = await resolveConfinedPath(realFile, realDeleteRoots, { kind: "file" });
+            if (!recheck) {
+                const err = new Error("Refusing to delete path outside allowed session directories.");
+                err.statusCode = 400;
+                throw err;
+            }
+            await unlink(recheck.realPath);
+            deletedPaths.push(recheck.realPath);
         }
     } catch (err) {
         err.deletedPaths = deletedPaths;
