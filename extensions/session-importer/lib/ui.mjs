@@ -69,7 +69,7 @@ export function renderUiHtml(apiToken = "") {
   html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 13px; line-height: 1.45; }
   button, input, select { font-family: inherit; font-size: inherit; color: inherit; }
 
-  .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; border: 1px solid var(--border); }
 
   /* Header */
   .header {
