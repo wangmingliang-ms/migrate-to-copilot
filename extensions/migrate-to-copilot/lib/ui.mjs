@@ -221,22 +221,21 @@ export function renderUiHtml(apiToken = "") {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .tag {
-    display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px;
-    font-size: 10.5px; font-weight: 600; white-space: nowrap; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 2px; padding: 0 5px; border-radius: 999px;
+    font-size: 10px; font-weight: 600; line-height: 15px; white-space: nowrap; flex-shrink: 0;
   }
   .tag-imported { background: var(--green-bg); color: var(--green); border: 1px solid rgba(63,185,80,0.35); }
   .tag-current { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(47,129,247,0.35); }
   .tag-source { background: var(--bg-subtle); color: var(--fg-muted); border: 1px solid var(--border); font-weight: 500; }
 
   .row-meta {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; align-items: center; gap: 8px;
     font-size: 11.5px; color: var(--fg-muted); min-width: 0; flex-wrap: nowrap;
   }
   .row-meta-items {
     display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0;
     overflow: hidden; white-space: nowrap;
   }
-  .row-meta-tail { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .id-chip {
     display: inline-flex; align-items: center; gap: 3px; font-family: var(--mono); font-size: 11px;
     padding: 1px 5px; border-radius: 4px; background: var(--bg-subtle); border: 1px solid var(--border-muted);
@@ -843,11 +842,16 @@ function renderRow(s) {
   const actionsHtml = isNative
     ? '<button class="btn btn-sm" data-preview="' + esc(s.key) + '">Preview</button>'
       + (safeNativeId ? '<button class="btn btn-primary btn-sm" data-open-deeplink="ghapp://sessions/' + esc(safeNativeId) + '" title="Open native Copilot session directly in GitHub Copilot App">Open in App</button>' : '')
-    : (safeImportedId ? '<button class="btn btn-sm" data-open-deeplink="ghapp://sessions/' + esc(safeImportedId) + '" title="Open imported session in GitHub Copilot App">Open in App</button>' : '')
-      + '<button class="btn btn-sm" data-preview="' + esc(s.key) + '">Preview</button>'
-      + '<button class="btn btn-primary btn-sm" data-import="' + esc(s.key) + '"' + (isBusy ? ' disabled' : '') + '>'
-        + (isBusy ? '<span class="spinner"></span> Importing' : (imp ? 'Re-import' : 'Import'))
-      + '</button>';
+    : (safeImportedId
+      ? '<button class="btn btn-sm" data-preview="' + esc(s.key) + '">Preview</button>'
+        + '<button class="btn btn-sm" data-import="' + esc(s.key) + '"' + (isBusy ? ' disabled' : '') + '>'
+          + (isBusy ? '<span class="spinner"></span> Importing' : 'Re-import')
+        + '</button>'
+        + '<button class="btn btn-primary btn-sm" data-open-deeplink="ghapp://sessions/' + esc(safeImportedId) + '" title="Open imported session in GitHub Copilot App">Open in App</button>'
+      : '<button class="btn btn-sm" data-preview="' + esc(s.key) + '">Preview</button>'
+        + '<button class="btn btn-primary btn-sm" data-import="' + esc(s.key) + '"' + (isBusy ? ' disabled' : '') + '>'
+          + (isBusy ? '<span class="spinner"></span> Importing' : (imp ? 'Re-import' : 'Import'))
+        + '</button>');
 
   return '<div class="row ' + selected + (checked ? ' checked' : '') + (isDeleting ? ' deleting' : '') + '" data-key="' + esc(s.key) + '">'
     + '<input type="checkbox" class="row-check" data-check-key="' + esc(s.key) + '"' + (checked ? ' checked' : '') + (isBusy || isDeleting ? ' disabled' : '') + ' aria-label="Select session: ' + esc(s.title) + '" title="Select session" />'
@@ -864,13 +868,9 @@ function renderRow(s) {
           + (s.model ? '<span class="meta-item">⚡ ' + esc(s.model) + '</span>' : '')
           + '<span class="meta-item meta-item-fixed" title="' + esc(s.updatedAt) + '">' + esc(relTime(s.updatedAtMs)) + '</span>'
           + '<span class="meta-item meta-item-fixed">' + esc(formatBytes(s.fileSize)) + '</span>'
+          + (imp ? '<span class="tag tag-imported" title="Imported ' + esc(imp.importedAt) + ' (' + esc(imp.eventCount) + ' events)">✓ Imported</span>' : '')
+          + (s.isCurrent ? '<span class="tag tag-current">Current</span>' : '')
         + '</div>'
-        + ((imp || s.isCurrent)
-          ? '<div class="row-meta-tail">'
-              + (imp ? '<span class="tag tag-imported" title="Imported ' + esc(imp.importedAt) + ' (' + esc(imp.eventCount) + ' events)">✓ Imported</span>' : '')
-              + (s.isCurrent ? '<span class="tag tag-current">Current</span>' : '')
-            + '</div>'
-          : '')
       + '</div>'
     + '</div>'
   + '</div>';
