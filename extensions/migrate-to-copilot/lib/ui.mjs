@@ -460,29 +460,29 @@ export function renderUiHtml(apiToken = "") {
   <button class="ctx-item danger" data-act="delete" id="ctxDelete">Delete Session…</button>
 </div>
 
-<div class="modal-backdrop" id="deleteModal">
+<div class="modal-backdrop" id="deleteModal" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle" aria-hidden="true">
   <div class="modal">
-    <h3 style="color:var(--red)">Delete Session?</h3>
+    <h3 id="deleteModalTitle" style="color:var(--red)">Delete Session?</h3>
     <div id="deleteModalDesc" style="font-size:12.5px;color:var(--fg)"></div>
     <div id="deleteModalMeta" class="modal-meta"></div>
     <div class="modal-actions">
-      <button class="btn" id="deleteModalCancelBtn">Cancel</button>
-      <button class="btn btn-danger" id="deleteModalConfirmBtn">Delete Permanently</button>
+      <button class="btn" id="deleteModalCancelBtn" type="button">Cancel</button>
+      <button class="btn btn-danger" id="deleteModalConfirmBtn" type="button">Delete Permanently</button>
     </div>
   </div>
 </div>
 
 <div class="toast-wrap" id="toastWrap"></div>
 
-<div class="modal-backdrop" id="importModal">
+<div class="modal-backdrop" id="importModal" role="dialog" aria-modal="true" aria-labelledby="importModalTitle" aria-hidden="true">
   <div class="modal">
-    <h3><span style="color:var(--green)">✓</span> Session Imported</h3>
+    <h3 id="importModalTitle"><span style="color:var(--green)">✓</span> Session Imported</h3>
     <div id="importModalDesc" style="font-size:12.5px;color:var(--fg)"></div>
     <div id="importModalMeta" class="modal-meta"></div>
     <div class="modal-actions">
-      <button class="btn" id="importModalCopyBtn">Copy CLI Cmd</button>
-      <button class="btn" id="importModalCloseBtn">Close</button>
-      <button class="btn btn-primary" id="importModalOpenBtn">Open in Copilot App</button>
+      <button class="btn" id="importModalCopyBtn" type="button">Copy CLI Cmd</button>
+      <button class="btn" id="importModalCloseBtn" type="button">Close</button>
+      <button class="btn btn-primary" id="importModalOpenBtn" type="button">Open in Copilot App</button>
     </div>
   </div>
 </div>
@@ -695,15 +695,14 @@ function scheduleCountsPoll() {
   countsPollTimer = setTimeout(async () => {
     countsPollTimer = null;
     try {
-      const res = await apiFetch("/api/counts");
+      const qs = state.snapshotId ? ("?snapshotId=" + encodeURIComponent(String(state.snapshotId))) : "";
+      const res = await apiFetch("/api/counts" + qs);
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
-      // Ignore stale count responses from a superseded catalog snapshot.
-      if (state.snapshotId && data.snapshotId && data.snapshotId !== state.snapshotId) {
-        scheduleCountsPoll();
-        return;
-      }
       state.countsPollFailures = 0;
+      if (data.snapshotId && data.superseded) {
+        state.snapshotId = data.snapshotId;
+      }
       if (data.counts) state.sourceCounts = data.counts;
       if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
       state.countsReady = Boolean(data.countsReady);
@@ -835,7 +834,7 @@ function renderRow(s) {
       + '</button>';
 
   return '<div class="row ' + selected + (checked ? ' checked' : '') + (isDeleting ? ' deleting' : '') + '" data-key="' + esc(s.key) + '">'
-    + '<input type="checkbox" class="row-check" data-check-key="' + esc(s.key) + '"' + (checked ? ' checked' : '') + (isBusy || isDeleting ? ' disabled' : '') + ' title="Select session" />'
+    + '<input type="checkbox" class="row-check" data-check-key="' + esc(s.key) + '"' + (checked ? ' checked' : '') + (isBusy || isDeleting ? ' disabled' : '') + ' aria-label="Select session: ' + esc(s.title) + '" title="Select session" />'
     + '<div class="app-icon ' + meta.cls + '" title="' + esc(s.sourceLabel) + '">' + meta.svg + '</div>'
     + '<div class="row-main">'
       + '<div class="row-top">'
@@ -1096,6 +1095,31 @@ async function openInCopilotApp(deepLink) {
   }
 }
 
+let lastFocusedBeforeModal = null;
+
+function openModalDialog(modalId, initialFocusId) {
+  lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const appEl = document.querySelector(".app");
+  if (appEl) appEl.inert = true;
+  const modal = $(modalId);
+  modal.setAttribute("aria-hidden", "false");
+  modal.classList.add("open");
+  $(initialFocusId)?.focus();
+}
+
+function closeModalDialog(modalId) {
+  const modal = $(modalId);
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+  const anyOpen = document.querySelector(".modal-backdrop.open");
+  if (!anyOpen) {
+    const appEl = document.querySelector(".app");
+    if (appEl) appEl.inert = false;
+    lastFocusedBeforeModal?.focus?.();
+    lastFocusedBeforeModal = null;
+  }
+}
+
 function showImportModal(sourceSession, data) {
   lastImportResult = data;
   const warnText = Array.isArray(data.warnings) && data.warnings.length
@@ -1104,7 +1128,7 @@ function showImportModal(sourceSession, data) {
   $("importModalDesc").textContent =
     "Imported " + data.summary.totalEvents + " events (" + data.summary.userMessages + " user, " + data.summary.assistantMessages + " assistant, " + data.summary.toolCalls + " tool calls) from " + sourceSession.sourceLabel + "." + warnText;
   $("importModalMeta").textContent = "Session ID: " + data.newSessionId + "\\nDeep Link: " + data.deepLink;
-  $("importModal").classList.add("open");
+  openModalDialog("importModal", "importModalOpenBtn");
 }
 
 async function runImport(key, overrideOpts = null) {
@@ -1272,12 +1296,12 @@ $("detailImportedResult").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-copy-text]");
   if (btn) copyText(btn.dataset.copyText, "Copied");
 });
-$("importModalCloseBtn").addEventListener("click", () => $("importModal").classList.remove("open"));
-$("importModal").addEventListener("click", (e) => { if (e.target === $("importModal")) $("importModal").classList.remove("open"); });
+$("importModalCloseBtn").addEventListener("click", () => closeModalDialog("importModal"));
+$("importModal").addEventListener("click", (e) => { if (e.target === $("importModal")) closeModalDialog("importModal"); });
 $("importModalCopyBtn").addEventListener("click", () => lastImportResult && copyText(lastImportResult.resumeCommand, "Copied CLI Cmd"));
 $("importModalOpenBtn").addEventListener("click", () => {
   if (!lastImportResult) return;
-  $("importModal").classList.remove("open");
+  closeModalDialog("importModal");
   openInCopilotApp(lastImportResult.deepLink);
 });
 $("detailMeta").addEventListener("click", (e) => {
@@ -1288,12 +1312,16 @@ $("detailMeta").addEventListener("click", (e) => {
 function toggleRowSelection(key, targetChecked, shiftKey) {
   if (state.importingKeys.has(key) || state.deletingKeys.has(key)) return;
   if (shiftKey && state.lastCheckedKey) {
-    const visible = visibleSessions().map((s) => s.key);
+    // Follow actual rendered DOM order (respecting active grouping and excluding collapsed groups).
+    const visible = Array.from($("listPane").querySelectorAll(".row[data-key]"))
+      .filter((el) => !el.closest(".group.collapsed"))
+      .map((el) => el.dataset.key);
     const a = visible.indexOf(state.lastCheckedKey);
     const b = visible.indexOf(key);
     if (a >= 0 && b >= 0) {
       const [lo, hi] = a < b ? [a, b] : [b, a];
       for (let i = lo; i <= hi; i++) {
+        if (state.importingKeys.has(visible[i]) || state.deletingKeys.has(visible[i])) continue;
         if (targetChecked) state.checkedKeys.add(visible[i]);
         else state.checkedKeys.delete(visible[i]);
       }
@@ -1404,29 +1432,35 @@ function promptDeleteSessions(list) {
   }
   pendingDeleteSessions = deletable;
   if (deletable.length === 1) {
-    $("deleteModalDesc").textContent = 'Permanently delete "' + deletable[0].title + '" from local disk? This cannot be undone.';
-    $("deleteModalMeta").textContent = deletable[0].filePath;
+    const paths = Array.isArray(deletable[0].rolloutPaths) && deletable[0].rolloutPaths.length > 1
+      ? deletable[0].rolloutPaths
+      : [deletable[0].filePath];
+    $("deleteModalDesc").textContent = 'Permanently delete "' + deletable[0].title + '" (' + (paths.length > 1 ? paths.length + ' rollout files' : 'from local disk') + ')? This cannot be undone.';
+    $("deleteModalMeta").textContent = paths.join("\\n");
   } else {
     $("deleteModalDesc").textContent = "Permanently delete " + deletable.length + " selected sessions from local disk? This cannot be undone.";
-    $("deleteModalMeta").textContent = deletable.slice(0, 6).map((s) => s.title).join("\\n") + (deletable.length > 6 ? "\\n...and " + (deletable.length - 6) + " more" : "");
+    $("deleteModalMeta").textContent = deletable.slice(0, 6).map((s) => {
+      const n = Array.isArray(s.rolloutPaths) && s.rolloutPaths.length > 1 ? (" (" + s.rolloutPaths.length + " files)") : "";
+      return s.title + n;
+    }).join("\\n") + (deletable.length > 6 ? "\\n...and " + (deletable.length - 6) + " more" : "");
   }
   $("deleteModalConfirmBtn").disabled = false;
   $("deleteModalConfirmBtn").textContent = deletable.length === 1 ? "Delete Permanently" : ("Delete " + deletable.length + " Sessions");
-  $("deleteModal").classList.add("open");
+  openModalDialog("deleteModal", "deleteModalCancelBtn");
 }
 
 function promptDeleteSession(s) {
   promptDeleteSessions([s]);
 }
 
-$("deleteModalCancelBtn").addEventListener("click", () => { pendingDeleteSessions = []; $("deleteModal").classList.remove("open"); });
-$("deleteModal").addEventListener("click", (e) => { if (e.target === $("deleteModal")) { pendingDeleteSessions = []; $("deleteModal").classList.remove("open"); } });
+$("deleteModalCancelBtn").addEventListener("click", () => { pendingDeleteSessions = []; closeModalDialog("deleteModal"); });
+$("deleteModal").addEventListener("click", (e) => { if (e.target === $("deleteModal")) { pendingDeleteSessions = []; closeModalDialog("deleteModal"); } });
 $("deleteModalConfirmBtn").addEventListener("click", async () => {
   const targets = pendingDeleteSessions.slice();
   if (!targets.length) return;
   pendingDeleteSessions = [];
   // Close the dialog immediately and show live progress in the bulk bar + dimmed rows.
-  $("deleteModal").classList.remove("open");
+  closeModalDialog("deleteModal");
   state.bulkBusy = true;
   for (const s of targets) {
     state.deletingKeys.add(s.key);
@@ -1588,7 +1622,7 @@ $("bulkImportBtn").addEventListener("click", async () => {
     $("importModalMeta").textContent = succeededItems
       .map((item) => item.source.title.slice(0, 40) + " -> " + item.data.newSessionId + " (" + item.data.resumeCommand + ")")
       .join("\\n");
-    $("importModal").classList.add("open");
+    openModalDialog("importModal", "importModalOpenBtn");
   }
   if (warningsAll.length && succeededItems.length <= 1) {
     toast("Import warnings: " + warningsAll.join("; "), "err");
@@ -1615,10 +1649,22 @@ $("listPane").addEventListener("contextmenu", (e) => {
 });
 window.addEventListener("click", () => { ctxMenu.classList.remove("open"); filterPopover.classList.remove("open"); });
 window.addEventListener("keydown", (e) => {
+  const openModal = document.querySelector(".modal-backdrop.open");
+  if (e.key === "Tab" && openModal) {
+    const focusables = Array.from(openModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+    if (focusables.length) {
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+    return;
+  }
   if (e.key === "Escape") {
     ctxMenu.classList.remove("open");
     filterPopover.classList.remove("open");
-    $("deleteModal").classList.remove("open");
+    if ($("deleteModal").classList.contains("open")) { pendingDeleteSessions = []; closeModalDialog("deleteModal"); }
+    if ($("importModal").classList.contains("open")) closeModalDialog("importModal");
   }
 });
 

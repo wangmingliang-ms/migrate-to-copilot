@@ -2,20 +2,23 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { makeSessionKey } from "./state.mjs";
+import { getCopilotHome, makeSessionKey } from "./state.mjs";
 import { EXTRA_PROVIDER_IDS, hydrateExtraEntry, indexAllExtraProviders } from "./providers/extra.mjs";
 
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 32 * 1024;
 const CATALOG_TTL_MS = 15_000;
 const MAX_HYDRATED_CACHE = 1000;
+const MAX_COUNT_META_CACHE = 20_000;
 const MAX_WORKSPACE_CACHE = 500;
 const MAX_SNAPSHOTS = 3;
 
 let snapshotSeq = 0;
 let catalogCache = { snapshotId: 0, at: 0, entries: [], warnings: [] };
+let inFlightCatalog = null;
 const snapshots = new Map(); // snapshotId -> { entries, warnings }
-const hydratedCache = new Map(); // cacheKey -> session meta
+const hydratedCache = new Map(); // cacheKey -> full session meta (interactive pagination)
+const countMetaCache = new Map(); // cacheKey -> lightweight count/workspace meta (background scan)
 const workspaceResolveCache = new Map(); // cacheKey -> resolved workspace
 
 let countsState = {
@@ -25,6 +28,8 @@ let countsState = {
     error: null,
     counts: emptyCounts(),
     workspaces: [],
+    liveSourceKeys: null,
+    codexRolloutsByKey: new Map(),
 };
 
 function emptyCounts() {
@@ -390,7 +395,7 @@ async function indexClaude(warnings) {
 }
 
 async function indexCopilot(warnings) {
-    const root = join(homedir(), ".copilot", "session-state");
+    const root = join(getCopilotHome(), "session-state");
     let entries;
     try {
         entries = await readdir(root, { withFileTypes: true });
@@ -468,24 +473,65 @@ function buildWorkspaceList(wsMap) {
     );
 }
 
+async function hydrateNonCopilotRaw(entry) {
+    let result = null;
+    try {
+        if (entry.kind === "codex") result = await hydrateCodex(entry);
+        else if (entry.kind === "claude") result = await hydrateClaude(entry);
+        else result = await hydrateExtraEntry(entry);
+    } catch {
+        result = null;
+    }
+    if (result && !result.workspaceKey) {
+        const ws = resolveCanonicalWorkspace(result.cwd, result.repository);
+        result.workspaceKey = ws.workspaceKey;
+        result.workspacePath = ws.workspacePath;
+        result.workspaceLabel = ws.workspaceLabel;
+        result.workspaceCategory = ws.category;
+        result.isWorktree = ws.isWorktree;
+    }
+    return result;
+}
+
+async function readNonCopilotCountMeta(entry) {
+    const cacheKey = entryCacheKey(entry);
+    if (countMetaCache.has(cacheKey)) return countMetaCache.get(cacheKey);
+    const full = hydratedCache.has(cacheKey)
+        ? hydratedCache.get(cacheKey)
+        : await hydrateNonCopilotRaw(entry);
+    const light = full
+        ? {
+            key: full.key,
+            source: full.source,
+            filePath: full.filePath,
+            mtimeMs: entry.mtimeMs,
+            workspaceKey: full.workspaceKey,
+            workspacePath: full.workspacePath,
+            workspaceLabel: full.workspaceLabel,
+            workspaceCategory: full.workspaceCategory || "other",
+            updatedAtMs: full.updatedAtMs || 0,
+        }
+        : null;
+    setBounded(countMetaCache, cacheKey, light, MAX_COUNT_META_CACHE);
+    return light;
+}
+
 function startBackgroundCounts(entries, snapshotId, imported = {}) {
     if (countsState.snapshotId === snapshotId && (countsState.ready || countsState.scanning)) return;
     const baseCounts = emptyCounts();
     const nonCopilotEntries = [];
     const copilotEntries = [];
-    const importedTargetIds = new Set(
-        Object.values(imported || {}).map((r) => r?.targetSessionId).filter(Boolean)
-    );
     for (const e of entries) {
         if (e.kind !== "copilot") nonCopilotEntries.push(e);
         else copilotEntries.push(e);
     }
-    countsState = { snapshotId, ready: false, scanning: true, error: null, counts: baseCounts, workspaces: [] };
+    countsState = { snapshotId, ready: false, scanning: true, error: null, counts: baseCounts, workspaces: [], liveSourceKeys: null, codexRolloutsByKey: new Map() };
 
     (async () => {
         const BATCH = 64;
         const tally = emptyCounts();
         const wsMap = new Map();
+        const codexRollouts = new Map();
         const addWs = (ws, mtimeMs = 0) => {
             if (!ws?.workspaceKey) return;
             const existing = wsMap.get(ws.workspaceKey);
@@ -504,13 +550,19 @@ function startBackgroundCounts(entries, snapshotId, imported = {}) {
             }
         };
 
-        // Hydrate Codex & Claude entries so only unique, non-subagent sessions are counted.
+        // Scan non-Copilot entries using the dedicated countMetaCache so large histories do not evict hydratedCache.
         const seenKeys = new Set();
         for (let i = 0; i < nonCopilotEntries.length; i += 16) {
             if (countsState.snapshotId !== snapshotId) return;
-            const res = await Promise.all(nonCopilotEntries.slice(i, i + 16).map(hydrateEntry));
+            const res = await Promise.all(nonCopilotEntries.slice(i, i + 16).map(readNonCopilotCountMeta));
             for (const s of res) {
-                if (!s || seenKeys.has(s.key)) continue;
+                if (!s) continue;
+                if (s.source === "codex" && s.filePath) {
+                    const list = codexRollouts.get(s.key) || [];
+                    list.push({ filePath: s.filePath, mtimeMs: s.mtimeMs || 0 });
+                    codexRollouts.set(s.key, list);
+                }
+                if (seenKeys.has(s.key)) continue;
                 seenKeys.add(s.key);
                 tally[s.source] = (tally[s.source] || 0) + 1;
                 if (s.workspaceKey) {
@@ -523,9 +575,25 @@ function startBackgroundCounts(entries, snapshotId, imported = {}) {
                 }
             }
         }
+        const codexRolloutsByKey = new Map();
+        for (const [k, list] of codexRollouts.entries()) {
+            if (list.length > 1) {
+                list.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.filePath.localeCompare(b.filePath));
+                codexRolloutsByKey.set(k, list.map((x) => x.filePath));
+            }
+        }
+        // Only suppress an imported SDK target when its source session still exists on disk.
+        const activeImportedTargetIds = new Set();
+        for (const [srcKey, rec] of Object.entries(imported || {})) {
+            if (rec?.targetSessionId && seenKeys.has(srcKey)) {
+                activeImportedTargetIds.add(rec.targetSessionId);
+            }
+        }
         if (countsState.snapshotId === snapshotId) {
             countsState.counts = { ...tally };
             countsState.workspaces = buildWorkspaceList(wsMap);
+            countsState.liveSourceKeys = new Set(seenKeys);
+            countsState.codexRolloutsByKey = codexRolloutsByKey;
         }
 
         // Count Copilot entries using the exact same readCopilotLightMeta + deduplication + imported-target exclusion as pagination.
@@ -536,7 +604,7 @@ function startBackgroundCounts(entries, snapshotId, imported = {}) {
                 const sessionId = info.meta.id || e.id;
                 const key = makeSessionKey(info.source, sessionId);
                 if (seenKeys.has(key)) continue;
-                if (info.source === "copilot-sdk" && importedTargetIds.has(sessionId)) continue;
+                if (info.source === "copilot-sdk" && activeImportedTargetIds.has(sessionId)) continue;
                 seenKeys.add(key);
                 tally[info.source] = (tally[info.source] || 0) + 1;
                 addWs(info.ws, info.updatedAtMs);
@@ -579,21 +647,32 @@ async function getCatalog(force = false, requestedSnapshotId = 0, imported = {})
     if (!force && catalogCache.entries.length && now - catalogCache.at < CATALOG_TTL_MS) {
         return catalogCache;
     }
-    const warnings = [];
-    const [codex, claude, copilot, extra] = await Promise.all([
-        indexCodex(warnings),
-        indexClaude(warnings),
-        indexCopilot(warnings),
-        indexAllExtraProviders(),
-    ]);
-    const entries = [...codex, ...claude, ...copilot, ...extra];
-    entries.sort(compareCatalogEntries);
+    if (!force && inFlightCatalog) {
+        return inFlightCatalog;
+    }
+    const buildPromise = (async () => {
+        const warnings = [];
+        const [codex, claude, copilot, extra] = await Promise.all([
+            indexCodex(warnings),
+            indexClaude(warnings),
+            indexCopilot(warnings),
+            indexAllExtraProviders(),
+        ]);
+        const entries = [...codex, ...claude, ...copilot, ...extra];
+        entries.sort(compareCatalogEntries);
 
-    const snapshotId = ++snapshotSeq;
-    catalogCache = { snapshotId, at: now, entries, warnings };
-    setBounded(snapshots, snapshotId, { entries, warnings }, MAX_SNAPSHOTS);
-    startBackgroundCounts(entries, snapshotId, imported);
-    return catalogCache;
+        const snapshotId = ++snapshotSeq;
+        catalogCache = { snapshotId, at: Date.now(), entries, warnings };
+        setBounded(snapshots, snapshotId, { entries, warnings }, MAX_SNAPSHOTS);
+        startBackgroundCounts(entries, snapshotId, imported);
+        return catalogCache;
+    })();
+    inFlightCatalog = buildPromise;
+    try {
+        return await buildPromise;
+    } finally {
+        if (inFlightCatalog === buildPromise) inFlightCatalog = null;
+    }
 }
 
 export function invalidateCatalog() {
@@ -602,16 +681,42 @@ export function invalidateCatalog() {
     countsState.snapshotId = 0;
     countsState.ready = false;
     countsState.scanning = false;
+    countsState.codexRolloutsByKey = new Map();
 }
 
-export async function getSourceCounts(force = false, imported = {}) {
-    await getCatalog(force, 0, imported);
+export async function getSourceCounts(requestedSnapshotId = 0, force = false, imported = {}) {
+    if (!force && requestedSnapshotId > 0) {
+        if (countsState.snapshotId === requestedSnapshotId) {
+            return {
+                snapshotId: countsState.snapshotId,
+                counts: { ...countsState.counts },
+                workspaces: countsState.workspaces,
+                countsReady: countsState.ready,
+                countsError: countsState.error,
+                superseded: false,
+            };
+        }
+        if (countsState.snapshotId > 0) {
+            return {
+                snapshotId: countsState.snapshotId,
+                counts: { ...countsState.counts },
+                workspaces: countsState.workspaces,
+                countsReady: countsState.ready,
+                countsError: countsState.error,
+                superseded: true,
+            };
+        }
+    }
+    if (force || !countsState.snapshotId) {
+        await getCatalog(force, 0, imported);
+    }
     return {
         snapshotId: countsState.snapshotId,
         counts: { ...countsState.counts },
         workspaces: countsState.workspaces,
         countsReady: countsState.ready,
         countsError: countsState.error,
+        superseded: Boolean(requestedSnapshotId > 0 && countsState.snapshotId !== requestedSnapshotId),
     };
 }
 
@@ -881,15 +986,19 @@ export async function paginateEntries(entries, hydrateFn, {
     hideCopilotApp = true,
     hideImported = false,
     imported = {},
+    liveSourceKeys = null,
     currentSessionId = "",
     batchSize = 16,
 } = {}) {
     const normalizedQ = String(q || "").trim().toLowerCase();
     const normalizedCwd = normalizeWorkspaceKey(cwd);
     const pageLimit = Math.min(Math.max(Number(limit) || 40, 1), 200);
-    const importedTargetIds = new Set(
-        Object.values(imported || {}).map((r) => r?.targetSessionId).filter(Boolean)
-    );
+    const importedTargetIds = new Set();
+    for (const [srcKey, rec] of Object.entries(imported || {})) {
+        if (!rec?.targetSessionId) continue;
+        if (liveSourceKeys && !liveSourceKeys.has(srcKey)) continue;
+        importedTargetIds.add(rec.targetSessionId);
+    }
     const seenKeys = new Set();
     let idx = Math.max(Number(cursor) || 0, 0);
     let nextCursor = idx;
@@ -974,11 +1083,23 @@ export async function getSessionPage({
         hideCopilotApp,
         hideImported,
         imported,
+        liveSourceKeys: countsState.liveSourceKeys || null,
         currentSessionId,
+    });
+
+    const enrichedSessions = page.sessions.map((s) => {
+        if (s.source === "codex") {
+            const rollouts = countsState.codexRolloutsByKey?.get(s.key);
+            if (Array.isArray(rollouts) && rollouts.length > 1) {
+                return { ...s, rolloutPaths: rollouts };
+            }
+        }
+        return s;
     });
 
     return {
         ...page,
+        sessions: enrichedSessions,
         snapshotId: catalog.snapshotId,
         sourceCounts: { ...countsState.counts },
         workspaces: countsState.workspaces,
@@ -986,6 +1107,74 @@ export async function getSessionPage({
         countsError: countsState.error,
         warnings: catalog.warnings,
     };
+}
+
+export function removeDeletedFromCatalog({ key, source, deletedPaths = [] }) {
+    const normSet = new Set(
+        deletedPaths.map((p) => (process.platform === "win32" ? p.toLowerCase() : p))
+    );
+    const matchesDeleted = (entry) => {
+        const ep = process.platform === "win32" ? entry.filePath.toLowerCase() : entry.filePath;
+        if (normSet.has(ep)) return true;
+        if (entry.dirPath) {
+            const dp = process.platform === "win32" ? entry.dirPath.toLowerCase() : entry.dirPath;
+            if (normSet.has(dp)) return true;
+        }
+        return false;
+    };
+    if (catalogCache.entries.length) {
+        catalogCache.entries = catalogCache.entries.filter((e) => !matchesDeleted(e));
+    }
+    for (const snap of snapshots.values()) {
+        if (Array.isArray(snap.entries)) {
+            snap.entries = snap.entries.filter((e) => !matchesDeleted(e));
+        }
+    }
+    for (const [ck, val] of hydratedCache.entries()) {
+        if (val && (val.key === key || normSet.has(process.platform === "win32" ? (val.filePath || "").toLowerCase() : (val.filePath || "")))) {
+            hydratedCache.delete(ck);
+        }
+    }
+    for (const [ck, val] of countMetaCache.entries()) {
+        if (val && (val.key === key || normSet.has(process.platform === "win32" ? (val.filePath || "").toLowerCase() : (val.filePath || "")))) {
+            countMetaCache.delete(ck);
+        }
+    }
+    if (countsState.codexRolloutsByKey && key) {
+        countsState.codexRolloutsByKey.delete(key);
+    }
+    if (countsState.liveSourceKeys && key) {
+        countsState.liveSourceKeys.delete(key);
+    }
+    if (source && countsState.counts && countsState.counts[source] > 0) {
+        countsState.counts = { ...countsState.counts, [source]: countsState.counts[source] - 1 };
+    }
+}
+
+export async function findRolloutPathsForSession(session, imported = {}) {
+    if (!session || session.source !== "codex") {
+        return session?.filePath ? [session.filePath] : [];
+    }
+    const cached = countsState.codexRolloutsByKey?.get(session.key);
+    if (Array.isArray(cached) && cached.length > 0) {
+        return [...cached];
+    }
+    const catalog = await getCatalog(false, 0, imported);
+    const matched = [];
+    const seen = new Set();
+    for (const entry of catalog.entries) {
+        if (entry.kind !== "codex") continue;
+        const s = await readNonCopilotCountMeta(entry);
+        if (s && s.key === session.key && s.filePath && !seen.has(s.filePath)) {
+            seen.add(s.filePath);
+            matched.push({ filePath: s.filePath, mtimeMs: entry.mtimeMs || 0 });
+        }
+    }
+    if (session.filePath && !seen.has(session.filePath)) {
+        matched.push({ filePath: session.filePath, mtimeMs: session.updatedAtMs || 0 });
+    }
+    matched.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.filePath.localeCompare(b.filePath));
+    return matched.map((m) => m.filePath);
 }
 
 export async function findSessionInEntries(entries, hydrateFn, key, { currentSessionId = "", filePath = "" } = {}) {
@@ -1029,9 +1218,15 @@ export async function findSessionInEntries(entries, hydrateFn, key, { currentSes
     return null;
 }
 
-export async function findSessionByKey(key, { currentSessionId = "", filePath = "" } = {}) {
-    const catalog = await getCatalog(false);
-    return findSessionInEntries(catalog.entries, hydrateEntry, key, { currentSessionId, filePath });
+export async function findSessionByKey(key, { currentSessionId = "", filePath = "", imported = {} } = {}) {
+    const catalog = await getCatalog(false, 0, imported);
+    const found = await findSessionInEntries(catalog.entries, hydrateEntry, key, { currentSessionId, filePath });
+    if (!found) return null;
+    if (found.source === "codex") {
+        const rolloutPaths = await findRolloutPathsForSession(found, imported);
+        if (rolloutPaths.length > 1) found.rolloutPaths = rolloutPaths;
+    }
+    return found;
 }
 
 export async function listSessionsForAction({ source = "all", limit = 50, currentSessionId = "", imported = {} } = {}) {

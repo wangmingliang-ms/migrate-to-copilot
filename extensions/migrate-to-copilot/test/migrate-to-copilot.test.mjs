@@ -421,8 +421,57 @@ test("OpenCode deduplicates SQLite + legacy JSON and Antigravity deletion remove
         const roots = getExtraSessionRoots();
         assert.ok(roots.revealRoots.some((r) => r.toLowerCase().includes("cursor")));
         assert.equal(roots.deleteRoots.some((r) => r.toLowerCase().includes("cursor")), false);
+
+        // Cline task deletion removes the entire task directory safely
+        const clineRoot = join(dir, "cline-tasks");
+        const clineTaskDir = join(clineRoot, "task-999");
+        await mkdir(clineTaskDir, { recursive: true });
+        const clineHist = join(clineTaskDir, "api_conversation_history.json");
+        await writeFile(clineHist, "[]");
+        await writeFile(join(clineTaskDir, "ui_messages.json"), "[]");
+        await deleteSessionFiles(
+            { source: "cline", filePath: clineHist, deletable: true },
+            { allowedDeleteRoots: [clineRoot] }
+        );
+        assert.equal(existsSync(clineTaskDir), false);
     } finally {
         await rm(dir, { recursive: true, force: true });
     }
+});
+
+test("convertSessionToImportEvents replays multi-segment Codex rollouts in order without duplicating overlap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mtc-codex-multi-"));
+    try {
+        const seg1 = join(dir, "rollout-1.jsonl");
+        const seg2 = join(dir, "rollout-2.jsonl");
+        writeFileSync(seg1, [
+            JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "First question" }] } }),
+            JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "First answer" }] } }),
+        ].join("\n") + "\n");
+        writeFileSync(seg2, [
+            JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "First answer" }] } }),
+            JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Second question" }] } }),
+            JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Second answer" }] } }),
+        ].join("\n") + "\n");
+
+        const conv = await convertSessionToImportEvents({
+            source: "codex",
+            filePath: seg2,
+            rolloutPaths: [seg1, seg2],
+        });
+        assert.deepEqual(
+            conv.events.map((e) => e.data.content),
+            ["First question", "First answer", "Second question", "Second answer"],
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("renderUiHtml includes accessible modal dialogs and session checkbox labels", () => {
+    const html = renderUiHtml("test-token-123");
+    assert.ok(html.includes('aria-label="Select session: '));
+    assert.ok(html.includes('role="dialog" aria-modal="true"'));
+    assert.ok(html.includes('openModalDialog("importModal", "importModalOpenBtn")'));
 });
 
