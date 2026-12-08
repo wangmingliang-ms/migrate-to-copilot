@@ -897,9 +897,11 @@ function renderList() {
   const groups = groupSessions(list);
   $("listPane").innerHTML = groups.map((g) => {
     const collapsed = state.collapsedGroups.has(g.id) ? "collapsed" : "";
+    const allInGroupChecked = g.items.length > 0 && g.items.every((s) => state.checkedKeys.has(s.key));
     return '<div class="group ' + collapsed + '" data-group="' + esc(g.id) + '">'
       + '<div class="group-header">'
         + '<div class="group-title">'
+          + '<input type="checkbox" class="group-check" data-group-check="' + esc(g.id) + '"' + (allInGroupChecked ? ' checked' : '') + ' title="Select all sessions in this group" style="margin:0;cursor:pointer;accent-color:var(--accent);flex-shrink:0" />'
           + '<svg class="chev" width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>'
           + g.icon + '<span title="' + esc(g.id) + '">' + esc(g.label) + '</span>'
         + '</div>'
@@ -908,6 +910,7 @@ function renderList() {
       + '<div class="group-body">' + g.items.map(renderRow).join("") + '</div>'
     + '</div>';
   }).join("") + footerHtml;
+  syncGroupCheckboxes();
 }
 
 function syncSelectedDom() {
@@ -1245,6 +1248,22 @@ function toggleRowSelection(key, targetChecked, shiftKey) {
 
 $("listPane").addEventListener("scroll", maybeAutoLoadMore, { passive: true });
 $("listPane").addEventListener("click", (e) => {
+  const groupCheck = e.target.closest("[data-group-check]");
+  if (groupCheck) {
+    e.stopPropagation();
+    const groupEl = groupCheck.closest(".group");
+    if (groupEl) {
+      for (const row of groupEl.querySelectorAll(".row[data-key]")) {
+        const k = row.dataset.key;
+        if (state.importingKeys.has(k) || state.deletingKeys.has(k)) continue;
+        if (groupCheck.checked) state.checkedKeys.add(k);
+        else state.checkedKeys.delete(k);
+      }
+      syncCheckedDom();
+    }
+    return;
+  }
+
   const checkBox = e.target.closest("[data-check-key]");
   if (checkBox) {
     e.stopPropagation();
@@ -1388,6 +1407,17 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
   if (failed.length) toast("Failed to delete " + failed.length + " session(s): " + failed.join("; "), "err");
 });
 
+function syncGroupCheckboxes() {
+  for (const groupEl of $("listPane").querySelectorAll(".group[data-group]")) {
+    const gcb = groupEl.querySelector("[data-group-check]");
+    if (!gcb) continue;
+    const rows = Array.from(groupEl.querySelectorAll(".row[data-key]"));
+    const checkedCount = rows.filter((r) => state.checkedKeys.has(r.dataset.key)).length;
+    gcb.checked = rows.length > 0 && checkedCount === rows.length;
+    gcb.indeterminate = checkedCount > 0 && checkedCount < rows.length;
+  }
+}
+
 function syncCheckedDom() {
   for (const row of $("listPane").querySelectorAll(".row[data-key]")) {
     const k = row.dataset.key;
@@ -1396,6 +1426,7 @@ function syncCheckedDom() {
     const cb = row.querySelector("[data-check-key]");
     if (cb && cb.checked !== isChecked) cb.checked = isChecked;
   }
+  syncGroupCheckboxes();
   renderBulkBar();
 }
 
