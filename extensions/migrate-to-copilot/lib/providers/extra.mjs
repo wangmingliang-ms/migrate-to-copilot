@@ -453,18 +453,70 @@ async function convertCodeBuddy(session, { signal } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. OpenCode (~/.local/share/opencode/storage/session/<project>/<ses>.json)
+// 4. OpenCode (both newer SQLite opencode.db and legacy storage/ JSON tree)
 // ---------------------------------------------------------------------------
-function getOpenCodeStorageRoot() {
-    const candidates = [
-        join(homedir(), ".local", "share", "opencode", "storage"),
-        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "opencode", "storage") : "",
+function getOpenCodeDataDirs() {
+    return [
+        join(homedir(), ".local", "share", "opencode"),
+        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "opencode") : "",
     ].filter(Boolean);
-    return candidates.find((p) => existsSync(p)) || candidates[0];
 }
 
-async function indexOpenCode(storageRoot = getOpenCodeStorageRoot()) {
+function getOpenCodeStorageRoot() {
+    const dirs = getOpenCodeDataDirs();
+    for (const d of dirs) {
+        const s = join(d, "storage");
+        if (existsSync(s)) return s;
+    }
+    return join(dirs[0], "storage");
+}
+
+function getOpenCodeDbPath() {
+    for (const d of getOpenCodeDataDirs()) {
+        const p = join(d, "opencode.db");
+        if (existsSync(p)) return p;
+    }
+    return join(getOpenCodeDataDirs()[0], "opencode.db");
+}
+
+async function indexOpenCodeSqlite(dbPath = getOpenCodeDbPath()) {
+    if (!dbPath || !existsSync(dbPath)) return [];
+    const DatabaseSync = await getDatabaseSync();
+    if (!DatabaseSync) return [];
+
     const out = [];
+    let db;
+    try {
+        db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+        const rows = db.prepare("SELECT id, directory, title, time_created, time_updated, time_archived FROM session WHERE time_archived IS NULL").all();
+        for (const row of rows) {
+            const mtimeMs = Number(row.time_updated) || Number(row.time_created) || Date.now();
+            out.push({
+                kind: "opencode",
+                isSqlite: true,
+                id: row.id,
+                dbPath,
+                filePath: dbPath,
+                title: cleanText(row.title || row.id, row.id),
+                cwd: row.directory || "",
+                size: 0,
+                createdAt: row.time_created ? new Date(Number(row.time_created)).toISOString() : new Date(mtimeMs).toISOString(),
+                mtimeMs,
+            });
+        }
+    } catch {
+        return [];
+    } finally {
+        try { db?.close(); } catch {}
+    }
+    return out;
+}
+
+async function indexOpenCode(storageRoot = getOpenCodeStorageRoot(), dbPath = getOpenCodeDbPath()) {
+    const out = [];
+    const sqliteItems = await indexOpenCodeSqlite(dbPath);
+    out.push(...sqliteItems);
+
     const sessRoot = join(storageRoot, "session");
     if (!existsSync(sessRoot)) return out;
     let projectDirs;
@@ -487,7 +539,7 @@ async function indexOpenCode(storageRoot = getOpenCodeStorageRoot()) {
             const filePath = join(projPath, f.name);
             try {
                 const st = await stat(filePath);
-                if (st.size > 0) out.push({ kind: "opencode", storageRoot, filePath, size: st.size, mtimeMs: st.mtimeMs });
+                if (st.size > 0) out.push({ kind: "opencode", isSqlite: false, storageRoot, filePath, size: st.size, mtimeMs: st.mtimeMs });
             } catch {
                 // skip
             }
@@ -497,6 +549,28 @@ async function indexOpenCode(storageRoot = getOpenCodeStorageRoot()) {
 }
 
 async function hydrateOpenCode(item) {
+    if (item.isSqlite) {
+        return {
+            key: makeSessionKey("opencode", item.id),
+            source: "opencode",
+            sourceLabel: "OpenCode",
+            clientName: "opencode",
+            sessionId: item.id,
+            title: item.title,
+            cwd: item.cwd,
+            repository: "",
+            branch: "",
+            model: "",
+            filePath: item.dbPath,
+            dbPath: item.dbPath,
+            isSqlite: true,
+            deletable: false,
+            fileSize: item.size,
+            createdAt: item.createdAt,
+            updatedAt: new Date(item.mtimeMs).toISOString(),
+            updatedAtMs: item.mtimeMs,
+        };
+    }
     const raw = JSON.parse(await readFile(item.filePath, "utf8"));
     const sessionId = raw.id || basename(item.filePath, ".json");
     const updatedAtMs = raw.time?.updated || item.mtimeMs;
@@ -514,6 +588,7 @@ async function hydrateOpenCode(item) {
         model: "",
         filePath: item.filePath,
         storageRoot: item.storageRoot,
+        isSqlite: false,
         fileSize: item.size,
         createdAt,
         updatedAt: new Date(updatedAtMs).toISOString(),
@@ -521,10 +596,78 @@ async function hydrateOpenCode(item) {
     };
 }
 
+function emitOpenCodeMessage(msgId, msg, parts, rawEvents) {
+    if (msg.role === "user") {
+        const texts = parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text);
+        const joined = texts.join("\n").trim();
+        if (joined) rawEvents.push({ type: "user.message", data: { content: joined } });
+    } else if (msg.role === "assistant") {
+        const texts = [];
+        const toolParts = [];
+        for (const p of parts) {
+            if (p?.type === "text" && typeof p.text === "string") texts.push(p.text);
+            else if (p?.type === "tool") toolParts.push(p);
+        }
+        const toolRequests = toolParts.map((tp) => ({
+            toolCallId: tp.callID || tp.id || randomUUID(),
+            name: tp.tool || "opencode_tool",
+            ...(tp.state?.input !== undefined ? { arguments: tp.state.input } : {}),
+        }));
+        const joined = texts.join("\n").trim();
+        if (joined || toolRequests.length) {
+            rawEvents.push({
+                type: "assistant.message",
+                data: {
+                    messageId: msgId,
+                    content: joined,
+                    ...(msg.modelID ? { model: msg.modelID } : {}),
+                    ...(toolRequests.length ? { toolRequests } : {}),
+                },
+            });
+        }
+        for (let i = 0; i < toolParts.length; i += 1) {
+            const tp = toolParts[i];
+            const tr = toolRequests[i];
+            rawEvents.push({
+                type: "tool.execution_start",
+                data: { toolCallId: tr.toolCallId, toolName: tr.name, ...(tr.arguments !== undefined ? { arguments: tr.arguments } : {}) },
+            });
+            const ok = tp.state?.status !== "error" && !tp.state?.error;
+            rawEvents.push({
+                type: "tool.execution_complete",
+                data: ok
+                    ? { toolCallId: tr.toolCallId, success: true, result: { content: stringifyOutput(tp.state?.output ?? "") } }
+                    : { toolCallId: tr.toolCallId, success: false, error: { message: stringifyOutput(tp.state?.error || "Tool failed") } },
+            });
+        }
+    }
+}
+
 async function convertOpenCode(session) {
+    const rawEvents = [];
+    if (session.isSqlite || (session.dbPath && session.dbPath.endsWith(".db"))) {
+        const DatabaseSync = await getDatabaseSync();
+        if (!DatabaseSync) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
+        const db = new DatabaseSync(session.dbPath || session.filePath, { open: true, readOnly: true });
+        try {
+            const msgRows = db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC").all(session.sessionId);
+            const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY time_created ASC, id ASC");
+            for (const mr of msgRows) {
+                let msg;
+                try { msg = JSON.parse(mr.data); } catch { continue; }
+                const parts = partStmt.all(mr.id).map((pr) => {
+                    try { return JSON.parse(pr.data); } catch { return null; }
+                }).filter(Boolean);
+                emitOpenCodeMessage(mr.id, msg, parts, rawEvents);
+            }
+        } finally {
+            try { db.close(); } catch {}
+        }
+        return { rawEvents, skippedLines: 0 };
+    }
+
     const storageRoot = session.storageRoot || dirname(dirname(dirname(session.filePath)));
     const msgDir = join(storageRoot, "message", session.sessionId);
-    const rawEvents = [];
     if (!existsSync(msgDir)) return { rawEvents, skippedLines: 0 };
 
     const msgFiles = (await readdir(msgDir)).filter((f) => f.endsWith(".json")).sort();
@@ -548,51 +691,7 @@ async function convertOpenCode(session) {
                 }
             }
         }
-
-        if (msg.role === "user") {
-            const texts = parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text);
-            const joined = texts.join("\n").trim();
-            if (joined) rawEvents.push({ type: "user.message", data: { content: joined } });
-        } else if (msg.role === "assistant") {
-            const texts = [];
-            const toolParts = [];
-            for (const p of parts) {
-                if (p?.type === "text" && typeof p.text === "string") texts.push(p.text);
-                else if (p?.type === "tool") toolParts.push(p);
-            }
-            const toolRequests = toolParts.map((tp) => ({
-                toolCallId: tp.callID || tp.id || randomUUID(),
-                name: tp.tool || "opencode_tool",
-                ...(tp.state?.input !== undefined ? { arguments: tp.state.input } : {}),
-            }));
-            const joined = texts.join("\n").trim();
-            if (joined || toolRequests.length) {
-                rawEvents.push({
-                    type: "assistant.message",
-                    data: {
-                        messageId: msgId,
-                        content: joined,
-                        ...(msg.modelID ? { model: msg.modelID } : {}),
-                        ...(toolRequests.length ? { toolRequests } : {}),
-                    },
-                });
-            }
-            for (let i = 0; i < toolParts.length; i += 1) {
-                const tp = toolParts[i];
-                const tr = toolRequests[i];
-                rawEvents.push({
-                    type: "tool.execution_start",
-                    data: { toolCallId: tr.toolCallId, toolName: tr.name, ...(tr.arguments !== undefined ? { arguments: tr.arguments } : {}) },
-                });
-                const ok = tp.state?.status !== "error" && !tp.state?.error;
-                rawEvents.push({
-                    type: "tool.execution_complete",
-                    data: ok
-                        ? { toolCallId: tr.toolCallId, success: true, result: { content: stringifyOutput(tp.state?.output ?? "") } }
-                        : { toolCallId: tr.toolCallId, success: false, error: { message: stringifyOutput(tp.state?.error || "Tool failed") } },
-                });
-            }
-        }
+        emitOpenCodeMessage(msgId, msg, parts, rawEvents);
     }
     return { rawEvents, skippedLines: 0 };
 }

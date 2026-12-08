@@ -275,10 +275,30 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
         await writeFile(join(ocRoot, "part", "msg_1", "prt_1.json"), JSON.stringify({ type: "text", text: "Fix button alignment" }));
         await writeFile(join(ocRoot, "message", "ses_1", "msg_2.json"), JSON.stringify({ id: "msg_2", role: "assistant", modelID: "claude-sonnet-4" }));
         await writeFile(join(ocRoot, "part", "msg_2", "prt_2.json"), JSON.stringify({ type: "text", text: "Fixed it." }));
-        const ocItems = await extraProviderAdapters.indexOpenCode(ocRoot);
+        const ocItems = await extraProviderAdapters.indexOpenCode(ocRoot, join(dir, "nonexistent-opencode.db"));
         const ocMeta = await extraProviderAdapters.hydrateOpenCode(ocItems[0]);
         const ocConv = await convertSessionToImportEvents(ocMeta, { includeTools: true });
         assert.equal(ocConv.events.length, 2);
+
+        // 4b. OpenCode SQLite (opencode.db) fixture
+        const { DatabaseSync } = await import("node:sqlite");
+        const ocDbPath = join(dir, "opencode.db");
+        const ocDb = new DatabaseSync(ocDbPath);
+        ocDb.exec("CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)");
+        ocDb.exec("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)");
+        ocDb.exec("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT)");
+        ocDb.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL)").run("ses_sql_1", "/proj/oc", "Refactor auth", 1700000000000, 1700000002000);
+        ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("m1", "ses_sql_1", 1700000000100, JSON.stringify({ role: "user" }));
+        ocDb.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p1", "m1", "ses_sql_1", 1700000000101, JSON.stringify({ type: "text", text: "Add JWT check" }));
+        ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("m2", "ses_sql_1", 1700000000200, JSON.stringify({ role: "assistant", modelID: "gpt-5.4" }));
+        ocDb.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p2", "m2", "ses_sql_1", 1700000000201, JSON.stringify({ type: "text", text: "Added JWT middleware." }));
+        ocDb.close();
+        const ocSqlItems = await extraProviderAdapters.indexOpenCode(join(dir, "missing-oc"), ocDbPath);
+        assert.equal(ocSqlItems.length, 1);
+        const ocSqlMeta = await extraProviderAdapters.hydrateOpenCode(ocSqlItems[0]);
+        assert.equal(ocSqlMeta.deletable, false);
+        const ocSqlConv = await convertSessionToImportEvents(ocSqlMeta, { includeTools: true });
+        assert.equal(ocSqlConv.events.length, 2);
 
         // 5. Cline fixture
         const clineTask = join(dir, "cline", "1700000001");
@@ -293,7 +313,6 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
         assert.equal(clConv.events.length, 2);
 
         // 6 & 7. Cursor + Kiro SQLite fixtures (via built-in node:sqlite)
-        const { DatabaseSync } = await import("node:sqlite");
         const cursorUser = join(dir, "Cursor", "User");
         await mkdir(join(cursorUser, "globalStorage"), { recursive: true });
         const curDb = new DatabaseSync(join(cursorUser, "globalStorage", "state.vscdb"));
