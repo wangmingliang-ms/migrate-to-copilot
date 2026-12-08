@@ -239,6 +239,20 @@ export function renderUiHtml(apiToken = "") {
   .meta-item-fixed { flex-shrink: 0; }
 
   .row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .row-check {
+    width: 15px; height: 15px; margin: 7px 0 0; cursor: pointer; flex-shrink: 0; accent-color: var(--accent);
+  }
+  .row.checked { background: var(--accent-bg); }
+
+  /* Bulk Action Bar */
+  .bulk-bar {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 16px; border-bottom: 1px solid var(--accent); background: var(--accent-bg);
+    flex-shrink: 0;
+  }
+  .bulk-bar.open { display: flex; }
+  .bulk-left { display: flex; align-items: center; gap: 10px; font-size: 12.5px; font-weight: 500; }
+  .bulk-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
   /* Detail Drawer */
   .detail-header {
@@ -378,6 +392,22 @@ export function renderUiHtml(apiToken = "") {
     <div class="pills" id="sourcePills"></div>
   </section>
 
+  <section class="bulk-bar" id="bulkBar">
+    <div class="bulk-left">
+      <label class="checkbox-label" style="padding:0;color:var(--fg)">
+        <input type="checkbox" id="bulkSelectAll" />
+        <span id="bulkCount">0 selected</span>
+      </label>
+      <button class="btn-icon" id="bulkClearBtn" style="font-size:11.5px">Clear</button>
+    </div>
+    <div class="bulk-actions">
+      <button class="btn btn-primary btn-sm" id="bulkImportBtn">Import</button>
+      <button class="btn btn-sm" id="bulkCopyIdsBtn">Copy IDs</button>
+      <button class="btn btn-sm" id="bulkCopyPathsBtn">Copy Paths</button>
+      <button class="btn btn-danger btn-sm" id="bulkDeleteBtn">Delete</button>
+    </div>
+  </section>
+
   <main class="main">
     <div class="list-pane" id="listPane">
       <div class="empty">Scanning local sessions...</div>
@@ -482,9 +512,12 @@ const state = {
   hideCopilotApp: true,
   hideImported: false,
   selectedKey: null,
+  checkedKeys: new Set(),
+  lastCheckedKey: null,
   collapsedGroups: new Set(),
   ctxSession: null,
   importingKeys: new Set(),
+  bulkBusy: false,
   nextCursor: 0,
   snapshotId: 0,
   hasMore: false,
@@ -739,6 +772,7 @@ function renderRow(s) {
   const isNative = isNativeCopilotSource(s.source);
   const isBusy = state.importingKeys.has(s.key);
   const selected = state.selectedKey === s.key ? "selected" : "";
+  const checked = state.checkedKeys.has(s.key);
   const shortId = s.sessionId.length > 14 ? s.sessionId.slice(0, 12) + "…" : s.sessionId;
 
   const safeNativeId = isNative && isSafeSessionId(s.sessionId) ? s.sessionId : "";
@@ -753,7 +787,8 @@ function renderRow(s) {
         + (isBusy ? '<span class="spinner"></span> Importing' : (imp ? 'Re-import' : 'Import'))
       + '</button>';
 
-  return '<div class="row ' + selected + '" data-key="' + esc(s.key) + '">'
+  return '<div class="row ' + selected + (checked ? ' checked' : '') + '" data-key="' + esc(s.key) + '">'
+    + '<input type="checkbox" class="row-check" data-check-key="' + esc(s.key) + '"' + (checked ? ' checked' : '') + (isBusy ? ' disabled' : '') + ' title="Select session" />'
     + '<div class="app-icon ' + meta.cls + '" title="' + esc(s.sourceLabel) + '">' + meta.svg + '</div>'
     + '<div class="row-main">'
       + '<div class="row-top">'
@@ -791,8 +826,38 @@ function maybeAutoLoadMore() {
   }
 }
 
+function getCheckedSessions() {
+  return state.sessions.filter((s) => state.checkedKeys.has(s.key));
+}
+
+function renderBulkBar() {
+  const bar = $("bulkBar");
+  const checked = getCheckedSessions();
+  if (!checked.length) {
+    bar.classList.remove("open");
+    return;
+  }
+  bar.classList.add("open");
+  const visible = visibleSessions();
+  const allVisibleChecked = visible.length > 0 && visible.every((s) => state.checkedKeys.has(s.key));
+  $("bulkSelectAll").checked = allVisibleChecked;
+  $("bulkSelectAll").indeterminate = !allVisibleChecked && checked.length > 0;
+  $("bulkCount").textContent = checked.length + " selected";
+
+  const importable = checked.filter((s) => !isNativeCopilotSource(s.source));
+  const deletable = checked.filter((s) => !s.isCurrent);
+  $("bulkImportBtn").textContent = importable.length ? ("Import (" + importable.length + ")") : "Import";
+  $("bulkImportBtn").disabled = state.bulkBusy || importable.length === 0;
+  $("bulkCopyIdsBtn").disabled = state.bulkBusy;
+  $("bulkCopyPathsBtn").disabled = state.bulkBusy;
+  $("bulkDeleteBtn").textContent = "Delete (" + deletable.length + ")";
+  $("bulkDeleteBtn").disabled = state.bulkBusy || deletable.length === 0;
+  $("bulkClearBtn").disabled = state.bulkBusy;
+}
+
 function renderList() {
   renderPills();
+  renderBulkBar();
   const list = visibleSessions();
   if (state.loadError && !list.length) {
     $("listPane").innerHTML = '<div class="empty" style="color:var(--red)">' + esc(state.loadError) + '</div>';
@@ -1115,6 +1180,30 @@ $("detailMeta").addEventListener("click", (e) => {
 
 $("listPane").addEventListener("scroll", maybeAutoLoadMore, { passive: true });
 $("listPane").addEventListener("click", (e) => {
+  const checkBox = e.target.closest("[data-check-key]");
+  if (checkBox) {
+    e.stopPropagation();
+    const key = checkBox.dataset.checkKey;
+    if (e.shiftKey && state.lastCheckedKey) {
+      const visible = visibleSessions().map((s) => s.key);
+      const a = visible.indexOf(state.lastCheckedKey);
+      const b = visible.indexOf(key);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) {
+          if (checkBox.checked) state.checkedKeys.add(visible[i]);
+          else state.checkedKeys.delete(visible[i]);
+        }
+      }
+    } else {
+      if (checkBox.checked) state.checkedKeys.add(key);
+      else state.checkedKeys.delete(key);
+    }
+    state.lastCheckedKey = key;
+    renderList();
+    return;
+  }
+
   const loadMoreBtn = e.target.closest("#loadMoreBtn");
   if (loadMoreBtn) { e.stopPropagation(); loadSessions({ append: true }); return; }
 
@@ -1167,44 +1256,133 @@ async function revealFile(filePath) {
   }
 }
 
-let pendingDeleteSession = null;
-function promptDeleteSession(s) {
-  if (s.isCurrent) { toast("Cannot delete the currently active session.", "err"); return; }
-  pendingDeleteSession = s;
-  $("deleteModalDesc").textContent = 'Permanently delete "' + s.title + '" from local disk? This cannot be undone.';
-  $("deleteModalMeta").textContent = s.filePath;
+let pendingDeleteSessions = [];
+function promptDeleteSessions(list) {
+  const deletable = list.filter((s) => !s.isCurrent);
+  if (!deletable.length) { toast("Cannot delete the currently active session.", "err"); return; }
+  pendingDeleteSessions = deletable;
+  if (deletable.length === 1) {
+    $("deleteModalDesc").textContent = 'Permanently delete "' + deletable[0].title + '" from local disk? This cannot be undone.';
+    $("deleteModalMeta").textContent = deletable[0].filePath;
+  } else {
+    $("deleteModalDesc").textContent = "Permanently delete " + deletable.length + " selected sessions from local disk? This cannot be undone.";
+    $("deleteModalMeta").textContent = deletable.slice(0, 6).map((s) => s.title).join("\\n") + (deletable.length > 6 ? "\\n...and " + (deletable.length - 6) + " more" : "");
+  }
   $("deleteModalConfirmBtn").disabled = false;
+  $("deleteModalConfirmBtn").textContent = deletable.length === 1 ? "Delete Permanently" : ("Delete " + deletable.length + " Sessions");
   $("deleteModal").classList.add("open");
 }
 
-$("deleteModalCancelBtn").addEventListener("click", () => { pendingDeleteSession = null; $("deleteModal").classList.remove("open"); });
-$("deleteModal").addEventListener("click", (e) => { if (e.target === $("deleteModal")) { pendingDeleteSession = null; $("deleteModal").classList.remove("open"); } });
+function promptDeleteSession(s) {
+  promptDeleteSessions([s]);
+}
+
+$("deleteModalCancelBtn").addEventListener("click", () => { pendingDeleteSessions = []; $("deleteModal").classList.remove("open"); });
+$("deleteModal").addEventListener("click", (e) => { if (e.target === $("deleteModal")) { pendingDeleteSessions = []; $("deleteModal").classList.remove("open"); } });
 $("deleteModalConfirmBtn").addEventListener("click", async () => {
-  const s = pendingDeleteSession;
-  if (!s) return;
+  const targets = pendingDeleteSessions.slice();
+  if (!targets.length) return;
   $("deleteModalConfirmBtn").disabled = true;
-  try {
-    const res = await apiFetch("/api/delete-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key: s.key }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Delete failed");
-    pendingDeleteSession = null;
-    $("deleteModal").classList.remove("open");
-    state.sessions = state.sessions.filter((x) => x.key !== s.key);
-    if (state.sourceCounts && state.sourceCounts[s.source] > 0) state.sourceCounts[s.source] -= 1;
-    if (state.selectedKey === s.key) {
-      $("detailPane").classList.remove("open");
-      state.selectedKey = null;
+  state.bulkBusy = true;
+  renderBulkBar();
+  let deleted = 0;
+  const failed = [];
+  for (const s of targets) {
+    try {
+      const res = await apiFetch("/api/delete-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: s.key }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Delete failed");
+      deleted += 1;
+      state.sessions = state.sessions.filter((x) => x.key !== s.key);
+      state.checkedKeys.delete(s.key);
+      if (state.sourceCounts && state.sourceCounts[s.source] > 0) state.sourceCounts[s.source] -= 1;
+      if (state.selectedKey === s.key) {
+        $("detailPane").classList.remove("open");
+        state.selectedKey = null;
+      }
+    } catch (err) {
+      failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Delete failed"));
     }
-    renderList();
-    toast("Deleted session from disk.", "ok");
-  } catch (err) {
-    $("deleteModalConfirmBtn").disabled = false;
-    toast("Delete failed: " + err.message, "err");
   }
+  pendingDeleteSessions = [];
+  state.bulkBusy = false;
+  $("deleteModal").classList.remove("open");
+  renderList();
+  if (deleted > 0) toast("Deleted " + deleted + " session" + (deleted > 1 ? "s" : "") + " from disk.", "ok");
+  if (failed.length) toast("Failed to delete " + failed.length + " session(s): " + failed.join("; "), "err");
+});
+
+// Bulk Action Bar handlers
+$("bulkSelectAll").addEventListener("change", (e) => {
+  const visible = visibleSessions();
+  if (e.target.checked) {
+    for (const s of visible) state.checkedKeys.add(s.key);
+  } else {
+    for (const s of visible) state.checkedKeys.delete(s.key);
+  }
+  renderList();
+});
+$("bulkClearBtn").addEventListener("click", () => {
+  state.checkedKeys.clear();
+  state.lastCheckedKey = null;
+  renderList();
+});
+$("bulkCopyIdsBtn").addEventListener("click", () => {
+  const checked = getCheckedSessions();
+  if (!checked.length) return;
+  copyText(checked.map((s) => s.sessionId).join("\\n"), "Copied " + checked.length + " Session IDs");
+});
+$("bulkCopyPathsBtn").addEventListener("click", () => {
+  const checked = getCheckedSessions();
+  if (!checked.length) return;
+  copyText(checked.map((s) => s.filePath).join("\\n"), "Copied " + checked.length + " File Paths");
+});
+$("bulkDeleteBtn").addEventListener("click", () => {
+  const checked = getCheckedSessions();
+  if (checked.length) promptDeleteSessions(checked);
+});
+$("bulkImportBtn").addEventListener("click", async () => {
+  const targets = getCheckedSessions().filter((s) => !isNativeCopilotSource(s.source) && !state.importingKeys.has(s.key));
+  if (!targets.length || state.bulkBusy) return;
+  state.bulkBusy = true;
+  // Mark all selected importable rows as importing (spinner + disabled) while processing sequentially.
+  for (const s of targets) state.importingKeys.add(s.key);
+  renderList();
+
+  const options = {
+    includeTools: $("optTools").checked,
+    maxToolOutputChars: $("optTruncate").checked ? 4000 : 0,
+    includeImages: $("optImages").checked,
+  };
+  let succeeded = 0;
+  const failed = [];
+  for (const s of targets) {
+    try {
+      const res = await apiFetch("/api/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: s.key, options }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Import failed");
+      if (data.record) state.imported[s.key] = data.record;
+      state.checkedKeys.delete(s.key);
+      succeeded += 1;
+    } catch (err) {
+      failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Import failed"));
+    } finally {
+      state.importingKeys.delete(s.key);
+      renderList();
+    }
+  }
+  state.bulkBusy = false;
+  renderList();
+  if (succeeded > 0) toast("Imported " + succeeded + " session" + (succeeded > 1 ? "s" : "") + " into new Copilot sessions.", "ok");
+  if (failed.length) toast("Failed to import " + failed.length + " session(s): " + failed.join("; "), "err");
 });
 
 // Right-click context menu
