@@ -183,7 +183,7 @@ export function renderUiHtml(apiToken = "") {
   /* Session Row */
   .row {
     display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
-    border-bottom: 1px solid var(--border-muted);
+    border-bottom: 1px solid var(--border-muted); cursor: pointer;
     transition: background 0.1s, opacity 0.12s;
   }
   .row:last-child { border-bottom: none; }
@@ -1185,29 +1185,35 @@ $("detailMeta").addEventListener("click", (e) => {
   if (btn) copyText(btn.dataset.copyId, "Copied Session ID");
 });
 
+function toggleRowSelection(key, targetChecked, shiftKey) {
+  if (state.importingKeys.has(key) || state.deletingKeys.has(key)) return;
+  if (shiftKey && state.lastCheckedKey) {
+    const visible = visibleSessions().map((s) => s.key);
+    const a = visible.indexOf(state.lastCheckedKey);
+    const b = visible.indexOf(key);
+    if (a >= 0 && b >= 0) {
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      for (let i = lo; i <= hi; i++) {
+        if (targetChecked) state.checkedKeys.add(visible[i]);
+        else state.checkedKeys.delete(visible[i]);
+      }
+      state.lastCheckedKey = key;
+      syncCheckedDom();
+      return;
+    }
+  }
+  if (targetChecked) state.checkedKeys.add(key);
+  else state.checkedKeys.delete(key);
+  state.lastCheckedKey = key;
+  syncCheckedDom();
+}
+
 $("listPane").addEventListener("scroll", maybeAutoLoadMore, { passive: true });
 $("listPane").addEventListener("click", (e) => {
   const checkBox = e.target.closest("[data-check-key]");
   if (checkBox) {
     e.stopPropagation();
-    const key = checkBox.dataset.checkKey;
-    if (e.shiftKey && state.lastCheckedKey) {
-      const visible = visibleSessions().map((s) => s.key);
-      const a = visible.indexOf(state.lastCheckedKey);
-      const b = visible.indexOf(key);
-      if (a >= 0 && b >= 0) {
-        const [lo, hi] = a < b ? [a, b] : [b, a];
-        for (let i = lo; i <= hi; i++) {
-          if (checkBox.checked) state.checkedKeys.add(visible[i]);
-          else state.checkedKeys.delete(visible[i]);
-        }
-      }
-    } else {
-      if (checkBox.checked) state.checkedKeys.add(key);
-      else state.checkedKeys.delete(key);
-    }
-    state.lastCheckedKey = key;
-    syncCheckedDom();
+    toggleRowSelection(checkBox.dataset.checkKey, checkBox.checked, e.shiftKey);
     return;
   }
 
@@ -1234,6 +1240,13 @@ $("listPane").addEventListener("click", (e) => {
     state.suppressScrollUntil = Date.now() + 250;
     renderList();
     return;
+  }
+
+  // Clicking anywhere else on a session row toggles its selection (supports Shift+Click range select).
+  const row = e.target.closest(".row");
+  if (row && !e.target.closest("button") && !window.getSelection?.()?.toString()) {
+    const key = row.dataset.key;
+    toggleRowSelection(key, !state.checkedKeys.has(key), e.shiftKey);
   }
 });
 
