@@ -5,20 +5,10 @@ import { dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { lstat, readdir, realpath, rmdir, unlink } from "node:fs/promises";
 import { renderUiHtml } from "./ui.mjs";
-import { getCopilotHome } from "./state.mjs";
-import { getExtraSessionRoots } from "./providers/extra.mjs";
+import { getAllSessionRoots } from "./providers/index.mjs";
 
 function getAllowedRoots() {
-    const coreRoots = [
-        resolve(homedir(), ".codex", "sessions"),
-        resolve(homedir(), ".claude", "projects"),
-        resolve(getCopilotHome(), "session-state"),
-    ];
-    const extra = getExtraSessionRoots();
-    return {
-        deleteRoots: [...coreRoots, ...extra.deleteRoots],
-        revealRoots: [...coreRoots, ...extra.revealRoots],
-    };
+    return getAllSessionRoots();
 }
 
 function isPidAlive(pid) {

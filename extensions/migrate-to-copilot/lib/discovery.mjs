@@ -1,12 +1,20 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
-import { getCopilotHome, makeSessionKey } from "./state.mjs";
-import { EXTRA_PROVIDER_IDS, getExtraSessionRoots, hydrateExtraEntry, indexAllExtraProviders } from "./providers/extra.mjs";
+import { makeSessionKey } from "./state.mjs";
+import {
+    classifyCopilotClient,
+    EXTRA_PROVIDER_IDS,
+    getAllSessionRoots,
+    hydrateProviderEntry,
+    indexAllProviders,
+    parseSimpleYaml,
+    readCopilotLightMeta as readCopilotLightMetaProvider,
+    stripWindowsExtendedPrefix,
+} from "./providers/index.mjs";
+export { classifyCopilotClient, parseSimpleYaml, stripWindowsExtendedPrefix };
 
-const HEAD_BYTES = 256 * 1024;
-const TAIL_BYTES = 32 * 1024;
 const CATALOG_TTL_MS = 15_000;
 const MAX_HYDRATED_CACHE = 1000;
 const MAX_COUNT_META_CACHE = 20_000;
@@ -53,15 +61,6 @@ function setBounded(map, key, value, maxSize) {
         const oldest = map.keys().next().value;
         map.delete(oldest);
     }
-}
-
-export function stripWindowsExtendedPrefix(p) {
-    if (typeof p !== "string") return "";
-    // Preserve Windows extended UNC semantics: \\?\UNC\server\share -> \\server\share
-    if (/^\\\\\?\\UNC\\/i.test(p)) {
-        return "\\\\" + p.slice(8);
-    }
-    return p.replace(/^\\\\\?\\/, "");
 }
 
 function stripTrailingSlashesKeepRoot(p) {
@@ -229,134 +228,8 @@ export function resolveCanonicalWorkspace(cwd, repository = "") {
     return result;
 }
 
-function cleanTitle(raw, fallback = "Untitled session") {
-    if (typeof raw !== "string") return fallback;
-    const cleaned = raw
-        .replace(/<system_reminder>[\s\S]*?<\/system_reminder>/gi, " ")
-        .replace(/<current_datetime>[\s\S]*?<\/current_datetime>/gi, " ")
-        .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ")
-        .replace(/<feishu-context[^>]*\/?>/gi, " ")
-        .replace(/<humming-hint>[\s\S]*?<\/humming-hint>/gi, " ")
-        .replace(/<[^>]+>/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-    if (!cleaned) return fallback;
-    return cleaned.length > 140 ? `${cleaned.slice(0, 137)}...` : cleaned;
-}
-
-async function readHeadAndTail(filePath, size) {
-    const handle = await open(filePath, "r");
-    try {
-        const headLen = Math.min(size, HEAD_BYTES);
-        const headBuf = Buffer.allocUnsafe(headLen);
-        const { bytesRead: headRead } = await handle.read(headBuf, 0, headLen, 0);
-        const headText = headBuf.subarray(0, headRead).toString("utf8");
-
-        let tailText = "";
-        if (size > HEAD_BYTES) {
-            const tailLen = Math.min(size - HEAD_BYTES, TAIL_BYTES);
-            const tailBuf = Buffer.allocUnsafe(tailLen);
-            const { bytesRead: tailRead } = await handle.read(tailBuf, 0, tailLen, size - tailLen);
-            tailText = tailBuf.subarray(0, tailRead).toString("utf8");
-        }
-        return { headText, tailText };
-    } finally {
-        await handle.close();
-    }
-}
-
-function parseJsonLines(text, skipFirst = false) {
-    const lines = text.split(/\r?\n/);
-    const start = skipFirst ? 1 : 0;
-    const items = [];
-    for (let i = start; i < lines.length; i += 1) {
-        const line = lines[i].trim();
-        if (!line || !line.startsWith("{")) continue;
-        try {
-            items.push(JSON.parse(line));
-        } catch {
-            // Partial line at buffer boundary is expected.
-        }
-    }
-    return items;
-}
-
-function extractTextFromContent(content) {
-    if (typeof content === "string") return content;
-    if (!Array.isArray(content)) return "";
-    const parts = [];
-    for (const block of content) {
-        if (!block || typeof block !== "object") continue;
-        if ((block.type === "text" || block.type === "input_text" || block.type === "output_text") && typeof block.text === "string") {
-            parts.push(block.text);
-        }
-    }
-    return parts.join("\n").trim();
-}
-
-export function parseSimpleYaml(text) {
-    const out = {};
-    const lines = text.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i];
-        if (!line || /^\s/.test(line)) continue;
-        const idx = line.indexOf(":");
-        if (idx <= 0) continue;
-        const key = line.slice(0, idx).trim();
-        let val = line.slice(idx + 1).trim();
-        if (val === "|-" || val === "|" || val === ">-" || val === ">") {
-            const block = [];
-            while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || lines[i + 1] === "")) {
-                i += 1;
-                block.push(lines[i].trim());
-            }
-            val = block.filter(Boolean).join(" ").trim();
-        } else if ((val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("'") && val.endsWith("'"))) {
-            val = val.slice(1, -1);
-        }
-        out[key] = val;
-    }
-    return out;
-}
-
-export function classifyCopilotClient(clientName) {
-    const c = (clientName || "").toLowerCase();
-    if (c === "github/autopilot") return { source: "copilot-app", sourceLabel: "Copilot App" };
-    if (c === "github/cli") return { source: "copilot-cli", sourceLabel: "Copilot CLI" };
-    if (c === "github/acp") return { source: "copilot-acp", sourceLabel: "Copilot ACP" };
-    if (c.includes("vscode")) return { source: "copilot-vscode", sourceLabel: "VS Code Copilot" };
-    return { source: "copilot-sdk", sourceLabel: "Copilot SDK" };
-}
-
-async function collectFilesRecursive(dir, predicate, results = [], warnings = []) {
-    let entries;
-    try {
-        entries = await readdir(dir, { withFileTypes: true });
-    } catch (err) {
-        if (err?.code && err.code !== "ENOENT") {
-            warnings.push(`Could not read ${dir}: ${err.code}`);
-        }
-        return results;
-    }
-    for (const entry of entries) {
-        if (entry.isSymbolicLink()) continue;
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-            await collectFilesRecursive(full, predicate, results, warnings);
-        } else if (entry.isFile() && predicate(entry.name, full)) {
-            results.push(full);
-        }
-    }
-    return results;
-}
-
 function getAllowedReadRoots() {
-    const core = [
-        resolve(homedir(), ".codex", "sessions"),
-        resolve(homedir(), ".claude", "projects"),
-        resolve(getCopilotHome(), "session-state"),
-    ];
-    return [...core, ...getExtraSessionRoots().revealRoots];
+    return getAllSessionRoots().revealRoots;
 }
 
 async function validateRealFileUnderRoots(filePath, roots) {
@@ -409,111 +282,8 @@ export async function assertSessionPathsInAllowedRoots(session) {
     };
 }
 
-async function indexCodex(warnings) {
-    const root = join(homedir(), ".codex", "sessions");
-    const files = await collectFilesRecursive(root, (name) => name.endsWith(".jsonl"), [], warnings);
-    const out = [];
-    for (const filePath of files) {
-        const ok = await validateRealFileUnderRoots(filePath, [root]);
-        if (ok && ok.st.size > 0) {
-            out.push({ kind: "codex", filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
-        }
-    }
-    return out;
-}
-
-async function indexClaude(warnings) {
-    const root = join(homedir(), ".claude", "projects");
-    let projectDirs = [];
-    try {
-        projectDirs = await readdir(root, { withFileTypes: true });
-    } catch (err) {
-        if (err?.code && err.code !== "ENOENT") {
-            warnings.push(`Could not read ${root}: ${err.code}`);
-        }
-        return [];
-    }
-    const out = [];
-    for (const dir of projectDirs) {
-        if (!dir.isDirectory() || dir.isSymbolicLink()) continue;
-        const projPath = join(root, dir.name);
-        let files;
-        try {
-            files = await readdir(projPath, { withFileTypes: true });
-        } catch {
-            continue;
-        }
-        for (const f of files) {
-            if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl") || f.name.startsWith("agent-")) continue;
-            const filePath = join(projPath, f.name);
-            const ok = await validateRealFileUnderRoots(filePath, [root]);
-            if (ok && ok.st.size > 0) {
-                out.push({ kind: "claude", filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
-            }
-        }
-    }
-    return out;
-}
-
-async function indexCopilot(warnings) {
-    const root = join(getCopilotHome(), "session-state");
-    let entries;
-    try {
-        entries = await readdir(root, { withFileTypes: true });
-    } catch (err) {
-        if (err?.code && err.code !== "ENOENT") {
-            warnings.push(`Could not read ${root}: ${err.code}`);
-        }
-        return [];
-    }
-    const dirs = entries.filter((e) => e.isDirectory() && !e.isSymbolicLink() && !e.name.startsWith("."));
-    const out = [];
-    const BATCH = 64;
-    for (let i = 0; i < dirs.length; i += BATCH) {
-        const chunk = await Promise.all(dirs.slice(i, i + BATCH).map(async (entry) => {
-            const dirPath = join(root, entry.name);
-            const filePath = join(dirPath, "events.jsonl");
-            const ok = await validateRealFileUnderRoots(filePath, [root]);
-            if (!ok || ok.st.size === 0) return null;
-            let yamlMtimeMs = 0;
-            const yamlOk = await validateRealFileUnderRoots(join(dirPath, "workspace.yaml"), [root]);
-            if (yamlOk) yamlMtimeMs = yamlOk.st.mtimeMs;
-            return {
-                kind: "copilot",
-                id: entry.name,
-                dirPath,
-                filePath: ok.realFile,
-                size: ok.st.size,
-                mtimeMs: ok.st.mtimeMs,
-                yamlMtimeMs,
-                birthtimeMs: ok.st.birthtimeMs || ok.st.mtimeMs,
-            };
-        }));
-        for (const item of chunk) if (item) out.push(item);
-    }
-    return out;
-}
-
-/**
- * Single authoritative lightweight reader for Copilot workspace.yaml metadata.
- * Shared by both list hydration and background source/workspace counting.
- */
 async function readCopilotLightMeta(item) {
-    let meta = {};
-    try {
-        const yamlText = await readFile(join(item.dirPath, "workspace.yaml"), "utf8");
-        meta = parseSimpleYaml(yamlText);
-    } catch {
-        // workspace.yaml optional.
-    }
-    const clientName = meta.last_client_name || meta.client_name || "copilot-sdk";
-    const { source, sourceLabel } = classifyCopilotClient(clientName);
-    const cwd = stripWindowsExtendedPrefix(meta.cwd || meta.git_root || "");
-    const repository = meta.repository || "";
-    const ws = resolveCanonicalWorkspace(cwd, repository);
-    // Use the exact same events.jsonl mtimeMs used for catalog sorting so global newest-first order is consistent.
-    const updatedAtMs = item.mtimeMs;
-    return { meta, clientName, source, sourceLabel, cwd, repository, ws, updatedAtMs };
+    return readCopilotLightMetaProvider(item, resolveCanonicalWorkspace);
 }
 
 const CATEGORY_ORDER = { project: 0, other: 1, temp: 2 };
@@ -530,9 +300,7 @@ function buildWorkspaceList(wsMap) {
 async function hydrateNonCopilotRaw(entry) {
     let result = null;
     try {
-        if (entry.kind === "codex") result = await hydrateCodex(entry);
-        else if (entry.kind === "claude") result = await hydrateClaude(entry);
-        else result = await hydrateExtraEntry(entry);
+        result = await hydrateProviderEntry(entry, resolveCanonicalWorkspace);
     } catch {
         result = null;
     }
@@ -706,13 +474,7 @@ async function getCatalog(force = false, requestedSnapshotId = 0, imported = {})
     }
     const buildPromise = (async () => {
         const warnings = [];
-        const [codex, claude, copilot, extra] = await Promise.all([
-            indexCodex(warnings),
-            indexClaude(warnings),
-            indexCopilot(warnings),
-            indexAllExtraProviders(),
-        ]);
-        const entries = [...codex, ...claude, ...copilot, ...extra];
+        const entries = await indexAllProviders(warnings);
         entries.sort(compareCatalogEntries);
 
         const snapshotId = ++snapshotSeq;
@@ -774,216 +536,13 @@ export async function getSourceCounts(requestedSnapshotId = 0, force = false, im
     };
 }
 
-async function hydrateCodex(item) {
-    const { headText } = await readHeadAndTail(item.filePath, item.size);
-    const records = parseJsonLines(headText, false);
-    let sessionId = "";
-    let cwd = "";
-    let model = "";
-    let createdAt = "";
-    let title = "";
-    let branch = "";
-
-    for (const rec of records) {
-        if (!createdAt && typeof rec.timestamp === "string") createdAt = rec.timestamp;
-        const payload = rec.payload && typeof rec.payload === "object" ? rec.payload : {};
-        if (rec.type === "session_meta") {
-            // Skip Codex subagent / guardian rollout files so they don't duplicate the parent session.
-            if (payload.source && typeof payload.source === "object" && payload.source.subagent) {
-                return null;
-            }
-            sessionId = payload.session_id || payload.id || sessionId;
-            cwd = stripWindowsExtendedPrefix(payload.cwd || cwd);
-            if (payload.timestamp) createdAt = payload.timestamp;
-            if (payload.git?.branch) branch = payload.git.branch;
-        } else if (rec.type === "turn_context") {
-            if (!cwd && payload.cwd) cwd = stripWindowsExtendedPrefix(payload.cwd);
-            if (!model && payload.model) model = payload.model;
-        } else if (rec.type === "event_msg" && payload.type === "thread_settings_applied") {
-            if (!model && payload.thread_settings?.model) model = payload.thread_settings.model;
-        } else if (rec.type === "response_item" && payload.type === "message" && payload.role === "user" && !title) {
-            const text = extractTextFromContent(payload.content);
-            if (/^\s*(#\s*AGENTS\.md instructions|<environment_context>|<INSTRUCTIONS>|<permissions instructions>)/i.test(text)) {
-                continue;
-            }
-            const candidate = cleanTitle(text, "");
-            if (candidate) title = candidate;
-        }
-    }
-
-    if (!sessionId) {
-        const match = basename(item.filePath).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-        sessionId = match ? match[1] : basename(item.filePath, ".jsonl");
-    }
-
-    return {
-        key: makeSessionKey("codex", sessionId),
-        source: "codex",
-        sourceLabel: "Codex",
-        clientName: "codex",
-        sessionId,
-        title: title || basename(item.filePath, ".jsonl"),
-        cwd,
-        repository: "",
-        branch,
-        model,
-        filePath: item.filePath,
-        fileSize: item.size,
-        createdAt: createdAt || new Date(item.mtimeMs).toISOString(),
-        updatedAt: new Date(item.mtimeMs).toISOString(),
-        updatedAtMs: item.mtimeMs,
-    };
-}
-
-async function hydrateClaude(item) {
-    const { headText, tailText } = await readHeadAndTail(item.filePath, item.size);
-    const headRecords = parseJsonLines(headText, false);
-    const tailRecords = tailText ? parseJsonLines(tailText, true) : [];
-    const allRecords = [...headRecords, ...tailRecords];
-
-    let sessionId = "";
-    let cwd = "";
-    let branch = "";
-    let model = "";
-    let createdAt = "";
-    let aiTitle = "";
-    let summaryTitle = "";
-    let firstUserTitle = "";
-
-    for (const rec of allRecords) {
-        if (!sessionId && typeof rec.sessionId === "string") sessionId = rec.sessionId;
-        if (!createdAt && typeof rec.timestamp === "string") createdAt = rec.timestamp;
-        if (!cwd && typeof rec.cwd === "string") cwd = stripWindowsExtendedPrefix(rec.cwd);
-        if (!cwd && rec.type === "attachment" && rec.attachment?.snapshot?.workingDirectory) {
-            cwd = stripWindowsExtendedPrefix(rec.attachment.snapshot.workingDirectory);
-        }
-        if (!branch && typeof rec.gitBranch === "string") branch = rec.gitBranch;
-        if (rec.type === "ai-title" && typeof rec.aiTitle === "string") aiTitle = rec.aiTitle;
-        if (rec.type === "summary" && typeof rec.summary === "string") summaryTitle = rec.summary;
-        if (!model && rec.type === "attachment" && rec.attachment?.identity?.modelId) {
-            model = rec.attachment.identity.modelId;
-        }
-        if (!model && rec.type === "assistant" && rec.message?.model && rec.message.model !== "<synthetic>") {
-            model = rec.message.model;
-        }
-        if (!firstUserTitle && rec.type === "user" && !rec.isSidechain && !rec.isMeta) {
-            const text = extractTextFromContent(rec.message?.content);
-            const candidate = cleanTitle(text, "");
-            if (candidate && !candidate.startsWith("[Image: source:")) {
-                firstUserTitle = candidate;
-            }
-        }
-    }
-
-    if (!sessionId) sessionId = basename(item.filePath, ".jsonl");
-    const title = cleanTitle(aiTitle || summaryTitle || firstUserTitle, sessionId);
-
-    return {
-        key: makeSessionKey("claude", sessionId),
-        source: "claude",
-        sourceLabel: "Claude Code",
-        clientName: "claude-code",
-        sessionId,
-        title,
-        cwd,
-        repository: "",
-        branch,
-        model,
-        filePath: item.filePath,
-        fileSize: item.size,
-        createdAt: createdAt || new Date(item.mtimeMs).toISOString(),
-        updatedAt: new Date(item.mtimeMs).toISOString(),
-        updatedAtMs: item.mtimeMs,
-    };
-}
-
-async function readHeadOnly(filePath, size, maxBytes = 64 * 1024) {
-    const handle = await open(filePath, "r");
-    try {
-        const len = Math.min(size, maxBytes);
-        const buf = Buffer.allocUnsafe(len);
-        const { bytesRead } = await handle.read(buf, 0, len, 0);
-        return buf.subarray(0, bytesRead).toString("utf8");
-    } finally {
-        await handle.close();
-    }
-}
-
-async function hydrateCopilot(item) {
-    const { meta, clientName, source, sourceLabel, cwd, repository, ws, updatedAtMs } = await readCopilotLightMeta(item);
-    let title = meta.name || meta.summary || "";
-    let model = "";
-    let fallbackModel = "";
-
-    try {
-        const headText = await readHeadOnly(item.filePath, item.size, title ? 64 * 1024 : HEAD_BYTES);
-        const recs = parseJsonLines(headText, false);
-        for (const rec of recs) {
-            const data = rec.data && typeof rec.data === "object" ? rec.data : null;
-            if (data) {
-                const concrete =
-                    (rec.type === "assistant.message" && data.model) ||
-                    (rec.type === "session.tool_baseline" && data.model) ||
-                    (rec.type === "session.usage_record" && data.model) ||
-                    (rec.type === "session.model_change" && data.newModel && data.newModel !== "auto" ? data.newModel : "") ||
-                    (rec.type === "session.start" && data.selectedModel && data.selectedModel !== "auto" ? data.selectedModel : "");
-                if (!model && typeof concrete === "string" && concrete) {
-                    model = concrete;
-                }
-                if (!fallbackModel) {
-                    const fb =
-                        (rec.type === "session.model_change" && data.newModel) ||
-                        (rec.type === "session.start" && data.selectedModel) ||
-                        "";
-                    if (typeof fb === "string" && fb) fallbackModel = fb;
-                }
-                if (!title && rec.type === "user.message" && typeof data.content === "string") {
-                    const candidate = cleanTitle(data.content, "");
-                    if (candidate) title = candidate;
-                }
-            }
-            if (title && model) break;
-        }
-    } catch {
-        // Ignore head read error.
-    }
-    if (!model && fallbackModel) model = fallbackModel;
-
-    const sessionId = meta.id || item.id;
-    return {
-        key: makeSessionKey(source, sessionId),
-        source,
-        sourceLabel,
-        clientName,
-        sessionId,
-        title: cleanTitle(title, sessionId),
-        cwd,
-        repository,
-        branch: meta.branch || "",
-        model,
-        filePath: item.filePath,
-        fileSize: item.size,
-        createdAt: meta.created_at || new Date(item.birthtimeMs || updatedAtMs).toISOString(),
-        updatedAt: new Date(updatedAtMs).toISOString(),
-        updatedAtMs,
-        workspaceKey: ws.workspaceKey,
-        workspacePath: ws.workspacePath,
-        workspaceLabel: ws.workspaceLabel,
-        workspaceCategory: ws.category,
-        isWorktree: ws.isWorktree,
-    };
-}
-
 async function hydrateEntry(item) {
     const cacheKey = entryCacheKey(item);
     if (hydratedCache.has(cacheKey)) return hydratedCache.get(cacheKey);
 
     let result = null;
     try {
-        if (item.kind === "codex") result = await hydrateCodex(item);
-        else if (item.kind === "claude") result = await hydrateClaude(item);
-        else if (item.kind === "copilot") result = await hydrateCopilot(item);
-        else result = await hydrateExtraEntry(item);
+        result = await hydrateProviderEntry(item, resolveCanonicalWorkspace);
     } catch {
         result = null;
     }

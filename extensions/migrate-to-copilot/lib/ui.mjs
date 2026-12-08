@@ -183,9 +183,12 @@ export function renderUiHtml(apiToken = "") {
   /* Session Row */
   .row {
     display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
-    border-bottom: 1px solid var(--border-muted); cursor: pointer;
+    border-bottom: 1px solid var(--border-muted); cursor: default;
     transition: background 0.1s, opacity 0.12s;
   }
+  .app.multi-select-mode .row { cursor: pointer; }
+  .row-check, .group-check { display: none; }
+  .app.multi-select-mode .row-check, .app.multi-select-mode .group-check { display: inline-block; }
   .row:last-child { border-bottom: none; }
   .row:hover { background: var(--bg-hover); }
   .row.selected { background: var(--accent-bg); }
@@ -392,6 +395,14 @@ export function renderUiHtml(apiToken = "") {
               <span>Hide Imported</span>
             </label>
           </div>
+          <div class="ctx-sep" style="margin:0"></div>
+          <div class="filter-section">
+            <span class="filter-label">Selection</span>
+            <label class="checkbox-label" style="padding:2px 0" title="Show checkboxes and click rows to select multiple sessions">
+              <input type="checkbox" id="optMultiSelect" />
+              <span>Multi-select mode</span>
+            </label>
+          </div>
         </div>
       </div>
       <button class="btn" id="refreshBtn" title="Refresh local sessions">
@@ -408,6 +419,7 @@ export function renderUiHtml(apiToken = "") {
         <span id="bulkCount">0 selected</span>
       </label>
       <button class="btn-icon" id="bulkClearBtn" style="font-size:11.5px">Clear</button>
+      <button class="btn-icon" id="bulkExitBtn" style="font-size:11.5px">Done</button>
     </div>
     <div class="bulk-actions">
       <button class="btn btn-primary btn-sm" id="bulkImportBtn">Import</button>
@@ -528,6 +540,7 @@ const state = {
   search: "",
   hideCopilotApp: true,
   hideImported: false,
+  multiSelectMode: false,
   selectedKey: null,
   checkedKeys: new Set(),
   lastCheckedKey: null,
@@ -879,10 +892,23 @@ function getCheckedSessions() {
   return visibleSessions().filter((s) => state.checkedKeys.has(s.key));
 }
 
+function setMultiSelectMode(enabled) {
+  state.multiSelectMode = Boolean(enabled);
+  const appEl = document.querySelector(".app");
+  if (appEl) appEl.classList.toggle("multi-select-mode", state.multiSelectMode);
+  const toggle = $("optMultiSelect");
+  if (toggle && toggle.checked !== state.multiSelectMode) toggle.checked = state.multiSelectMode;
+  if (!state.multiSelectMode) {
+    state.checkedKeys.clear();
+    state.lastCheckedKey = null;
+  }
+  syncCheckedDom();
+}
+
 function renderBulkBar() {
   const bar = $("bulkBar");
   const checked = getCheckedSessions();
-  if (!checked.length && !state.bulkProgressText) {
+  if (!state.multiSelectMode && !checked.length && !state.bulkProgressText) {
     bar.classList.remove("open");
     return;
   }
@@ -900,11 +926,12 @@ function renderBulkBar() {
   const deletable = checked.filter(canDeleteSession);
   $("bulkImportBtn").textContent = importable.length ? ("Import (" + importable.length + ")") : "Import";
   $("bulkImportBtn").disabled = state.bulkBusy || importable.length === 0;
-  $("bulkCopyIdsBtn").disabled = state.bulkBusy;
-  $("bulkCopyPathsBtn").disabled = state.bulkBusy;
+  $("bulkCopyIdsBtn").disabled = state.bulkBusy || checked.length === 0;
+  $("bulkCopyPathsBtn").disabled = state.bulkBusy || checked.length === 0;
   $("bulkDeleteBtn").textContent = "Delete (" + deletable.length + ")";
   $("bulkDeleteBtn").disabled = state.bulkBusy || deletable.length === 0;
-  $("bulkClearBtn").disabled = state.bulkBusy;
+  $("bulkClearBtn").disabled = state.bulkBusy || checked.length === 0;
+  $("bulkExitBtn").disabled = state.bulkBusy;
 }
 
 function renderList() {
@@ -1313,6 +1340,7 @@ $("detailMeta").addEventListener("click", (e) => {
 });
 
 function toggleRowSelection(key, targetChecked, shiftKey) {
+  if (!state.multiSelectMode) return;
   if (state.importingKeys.has(key) || state.deletingKeys.has(key)) return;
   if (shiftKey && state.lastCheckedKey) {
     // Follow actual rendered DOM order (respecting active grouping and excluding collapsed groups).
@@ -1390,9 +1418,9 @@ $("listPane").addEventListener("click", (e) => {
     return;
   }
 
-  // Clicking anywhere else on a session row toggles its selection (supports Shift+Click range select).
+  // Only select rows on click when Multi-select mode is explicitly enabled from the View menu.
   const row = e.target.closest(".row");
-  if (row && !e.target.closest("button") && !window.getSelection?.()?.toString()) {
+  if (state.multiSelectMode && row && !e.target.closest("button") && !window.getSelection?.()?.toString()) {
     const key = row.dataset.key;
     toggleRowSelection(key, !state.checkedKeys.has(key), e.shiftKey);
   }
@@ -1405,6 +1433,10 @@ $("filterMenuBtn").addEventListener("click", (e) => {
   filterPopover.classList.toggle("open");
 });
 filterPopover.addEventListener("click", (e) => e.stopPropagation());
+$("optMultiSelect").addEventListener("change", (e) => {
+  setMultiSelectMode(e.target.checked);
+  filterPopover.classList.remove("open");
+});
 
 // Reveal in File Explorer & Delete Session helpers
 async function revealFile(filePath) {
@@ -1551,6 +1583,9 @@ $("bulkClearBtn").addEventListener("click", () => {
   state.checkedKeys.clear();
   state.lastCheckedKey = null;
   syncCheckedDom();
+});
+$("bulkExitBtn").addEventListener("click", () => {
+  setMultiSelectMode(false);
 });
 $("bulkCopyIdsBtn").addEventListener("click", () => {
   const checked = getCheckedSessions();

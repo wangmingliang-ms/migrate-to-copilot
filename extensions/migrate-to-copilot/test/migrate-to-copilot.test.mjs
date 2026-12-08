@@ -10,7 +10,7 @@ import { loadImportState, recordImport, isSafeSessionId } from "../lib/state.mjs
 import { convertSessionToImportEvents, previewSession } from "../lib/converters.mjs";
 import { startCanvasServer, deleteSessionFiles } from "../lib/server.mjs";
 import { renderUiHtml } from "../lib/ui.mjs";
-import { extraProviderAdapters, uriToLocalPath, getExtraSessionRoots } from "../lib/providers/extra.mjs";
+import { extraProviderAdapters, uriToLocalPath, getExtraSessionRoots } from "../lib/providers/index.mjs";
 
 test("paginateEntries does not skip sessions when page fills mid-batch", async () => {
     const total = 56;
@@ -468,10 +468,13 @@ test("convertSessionToImportEvents replays multi-segment Codex rollouts in order
     }
 });
 
-test("renderUiHtml includes accessible modal dialogs and session checkbox labels", () => {
+test("renderUiHtml includes accessible modal dialogs, session checkbox labels, and opt-in multi-select mode", () => {
     const html = renderUiHtml("test-token-123");
     assert.ok(html.includes('aria-label="Select session: '));
     assert.ok(html.includes('role="dialog" aria-modal="true"'));
     assert.ok(html.includes('openModalDialog("importModal", "importModalOpenBtn")'));
+    assert.ok(html.includes('id="optMultiSelect"'), "View menu should expose opt-in Multi-select mode toggle");
+    assert.ok(html.includes('multiSelectMode: false'), "Multi-select mode must be off by default");
+    assert.ok(html.includes('if (state.multiSelectMode && row'), "Row click should only select in multi-select mode");
 });
 
