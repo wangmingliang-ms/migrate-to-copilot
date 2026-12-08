@@ -1,0 +1,19 @@
+{
+  "name": "copilot-session-importer",
+  "metadata": {
+    "description": "GitHub Copilot Canvas plugin for browsing, previewing, importing, and opening Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions.",
+    "version": "1.0.0"
+  },
+  "owner": {
+    "name": "Miller Wang",
+    "url": "https://github.com/wangmingliang-ms"
+  },
+  "plugins": [
+    {
+      "name": "session-importer",
+      "source": ".",
+      "description": "Browse, filter by workspace/provider, preview, import, and open Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
+      "version": "1.0.0"
+    }
+  ]
+}
