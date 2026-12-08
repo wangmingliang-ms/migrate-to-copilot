@@ -36,88 +36,69 @@ function extractTextFromBlocks(content) {
     return parts.join("\n").trim();
 }
 
+function buildImageBlob(mimeType, data, displayName, counters) {
+    if (typeof data !== "string" || !data) {
+        counters.omittedImages += 1;
+        return null;
+    }
+    const approxBytes = Math.floor((data.length * 3) / 4);
+    if (approxBytes > MAX_INLINE_IMAGE_BYTES) {
+        counters.omittedImages += 1;
+        return null;
+    }
+    const safeMime = mimeType || "image/png";
+    const ext = safeMime.split("/")[1] || "bin";
+    return {
+        type: "blob",
+        mimeType: safeMime,
+        displayName: displayName || `image.${ext}`,
+        data,
+    };
+}
+
 function extractImagesFromClaudeBlocks(content, includeImages, counters) {
-    if (!Array.isArray(content)) return [];
+    if (!Array.isArray(content) || !includeImages) return [];
     const attachments = [];
     let idx = 1;
     for (const block of content) {
         if (block?.type !== "image") continue;
-        if (!includeImages) continue;
-        if (block.source?.type === "base64" && typeof block.source.data === "string") {
-            const approxBytes = Math.floor((block.source.data.length * 3) / 4);
-            if (approxBytes <= MAX_INLINE_IMAGE_BYTES) {
-                const mimeType = block.source.media_type || "image/png";
-                const ext = mimeType.split("/")[1] || "bin";
-                attachments.push({
-                    type: "blob",
-                    mimeType,
-                    displayName: `image-${idx}.${ext}`,
-                    data: block.source.data,
-                });
-                idx += 1;
-            } else {
-                counters.omittedImages += 1;
-            }
-        } else {
-            counters.omittedImages += 1;
-        }
+        const mimeType = block.source?.media_type || "image/png";
+        const ext = mimeType.split("/")[1] || "bin";
+        const blob = block.source?.type === "base64"
+            ? buildImageBlob(mimeType, block.source.data, `image-${idx}.${ext}`, counters)
+            : (counters.omittedImages += 1, null);
+        if (blob) { attachments.push(blob); idx += 1; }
     }
     return attachments;
 }
 
 function extractImagesFromCodexBlocks(content, includeImages, counters) {
-    if (!Array.isArray(content)) return [];
+    if (!Array.isArray(content) || !includeImages) return [];
     const attachments = [];
     let idx = 1;
     for (const block of content) {
         if (block?.type !== "input_image" && block?.type !== "image") continue;
-        if (!includeImages) continue;
         const url = typeof block.image_url === "string" ? block.image_url : block.image_url?.url;
         const match = typeof url === "string" ? url.match(/^data:([^;]+);base64,(.+)$/i) : null;
-        if (match) {
-            const mimeType = match[1];
-            const data = match[2];
-            const approxBytes = Math.floor((data.length * 3) / 4);
-            if (approxBytes <= MAX_INLINE_IMAGE_BYTES) {
-                const ext = mimeType.split("/")[1] || "bin";
-                attachments.push({
-                    type: "blob",
-                    mimeType,
-                    displayName: `image-${idx}.${ext}`,
-                    data,
-                });
-                idx += 1;
-            } else {
-                counters.omittedImages += 1;
-            }
-        } else {
-            counters.omittedImages += 1;
-        }
+        if (!match) { counters.omittedImages += 1; continue; }
+        const ext = match[1].split("/")[1] || "bin";
+        const blob = buildImageBlob(match[1], match[2], `image-${idx}.${ext}`, counters);
+        if (blob) { attachments.push(blob); idx += 1; }
     }
     return attachments;
 }
 
 function extractImagesFromCopilotAttachments(rawAttachments, includeImages, counters) {
-    if (!Array.isArray(rawAttachments)) return [];
+    if (!Array.isArray(rawAttachments) || !includeImages) return [];
     const attachments = [];
     for (const att of rawAttachments) {
         if (!att || typeof att !== "object") continue;
-        if (!includeImages) continue;
-        if (att.type === "blob" && typeof att.data === "string" && typeof att.mimeType === "string") {
-            const approxBytes = Math.floor((att.data.length * 3) / 4);
-            if (approxBytes <= MAX_INLINE_IMAGE_BYTES) {
-                attachments.push({
-                    type: "blob",
-                    mimeType: att.mimeType,
-                    displayName: typeof att.displayName === "string" && att.displayName ? att.displayName : "attachment",
-                    data: att.data,
-                });
-            } else {
-                counters.omittedImages += 1;
-            }
-        } else {
+        if (att.type !== "blob" || typeof att.mimeType !== "string") {
             counters.omittedImages += 1;
+            continue;
         }
+        const blob = buildImageBlob(att.mimeType, att.data, att.displayName || "attachment", counters);
+        if (blob) attachments.push(blob);
     }
     return attachments;
 }
@@ -142,23 +123,35 @@ function stringifyToolOutput(output) {
     return "";
 }
 
-async function streamJsonl(filePath, onRecord, counters) {
-    const rl = createInterface({
-        input: createReadStream(filePath, { encoding: "utf8" }),
-        crlfDelay: Infinity,
-    });
-    for await (const line of rl) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith("{")) continue;
-        let obj;
-        try {
-            obj = JSON.parse(trimmed);
-        } catch {
-            counters.skippedLines += 1;
-            continue;
+async function streamJsonl(filePath, onRecord, counters, signal) {
+    const stream = createReadStream(filePath, { encoding: "utf8" });
+    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    const onAbort = () => { rl.close(); stream.destroy(); };
+    if (signal) {
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+        for await (const line of rl) {
+            if (signal?.aborted) break;
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            let obj;
+            try {
+                obj = JSON.parse(trimmed);
+            } catch {
+                counters.skippedLines += 1;
+                continue;
+            }
+            if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+                counters.skippedLines += 1;
+                continue;
+            }
+            onRecord(obj);
         }
-        // Keep converter logic outside JSON.parse catch so logic bugs surface loudly.
-        onRecord(obj);
+    } finally {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        stream.destroy();
     }
 }
 
@@ -287,7 +280,7 @@ function normalizeImportEvents(rawEvents, { includeTools = true, maxToolOutputCh
     return events.filter((ev) => !(ev.type === "assistant.message" && !ev.data.content && !ev.data.toolRequests?.length));
 }
 
-async function streamCodexRecords(filePath, options, counters, emit) {
+async function streamCodexRecords(filePath, options, counters, emit, signal) {
     let currentModel = "";
     let currentTurnId = "";
 
@@ -371,10 +364,10 @@ async function streamCodexRecords(filePath, options, counters, emit) {
                 },
             });
         }
-    }, counters);
+    }, counters, signal);
 }
 
-async function streamClaudeRecords(filePath, options, counters, emit) {
+async function streamClaudeRecords(filePath, options, counters, emit, signal) {
     await streamJsonl(filePath, (rec) => {
         if (rec.isSidechain || rec.isMeta) return;
         const msg = rec.message;
@@ -461,10 +454,10 @@ async function streamClaudeRecords(filePath, options, counters, emit) {
                 }
             }
         }
-    }, counters);
+    }, counters, signal);
 }
 
-async function streamCopilotRecords(filePath, options, counters, emit) {
+async function streamCopilotRecords(filePath, options, counters, emit, signal) {
     await streamJsonl(filePath, (rec) => {
         if (rec.type === "user.message" && rec.data) {
             const content = typeof rec.data.content === "string" ? rec.data.content : "";
@@ -525,7 +518,7 @@ async function streamCopilotRecords(filePath, options, counters, emit) {
                 },
             });
         }
-    }, counters);
+    }, counters, signal);
 }
 
 function formatPreviewItem(ev) {
@@ -559,10 +552,10 @@ function formatPreviewItem(ev) {
     return null;
 }
 
-async function runSourceStreamer(session, opts, counters, emit) {
-    if (session.source === "codex") return streamCodexRecords(session.filePath, opts, counters, emit);
-    if (session.source === "claude") return streamClaudeRecords(session.filePath, opts, counters, emit);
-    return streamCopilotRecords(session.filePath, opts, counters, emit);
+async function runSourceStreamer(session, opts, counters, emit, signal) {
+    if (session.source === "codex") return streamCodexRecords(session.filePath, opts, counters, emit, signal);
+    if (session.source === "claude") return streamClaudeRecords(session.filePath, opts, counters, emit, signal);
+    return streamCopilotRecords(session.filePath, opts, counters, emit, signal);
 }
 
 export async function convertSessionToImportEvents(session, options = {}) {
@@ -586,7 +579,7 @@ export async function convertSessionToImportEvents(session, options = {}) {
 /**
  * Stream a session for preview without retaining the entire event array in memory.
  */
-export async function previewSession(session, { maxItems = 60 } = {}) {
+export async function previewSession(session, { maxItems = 60, signal } = {}) {
     const opts = { includeTools: true, includeImages: false, maxToolOutputChars: 1000 };
     const counters = { skippedLines: 0, omittedImages: 0 };
     const summary = { totalEvents: 0, userMessages: 0, assistantMessages: 0, toolCalls: 0 };
@@ -602,7 +595,7 @@ export async function previewSession(session, { maxItems = 60 } = {}) {
             const item = formatPreviewItem(ev);
             if (item) preview.push(item);
         }
-    });
+    }, signal);
 
     return {
         summary,

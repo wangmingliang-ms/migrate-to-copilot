@@ -128,9 +128,10 @@ export async function importIntoNewSession(sessionMeta, options = {}, { fallback
         runtime: RuntimeConnection.forSpawnedStdio({ path: cliPath }),
     });
 
-    await client.start();
     let createdSession = null;
     let committed = false;
+    let importRpcAttempted = false;
+    let primaryError = null;
     const warnings = [];
     if (converted.skippedLines > 0) {
         warnings.push(`Skipped ${converted.skippedLines} malformed JSONL line(s).`);
@@ -140,6 +141,7 @@ export async function importIntoNewSession(sessionMeta, options = {}, { fallback
     }
 
     try {
+        await client.start();
         createdSession = await client.createSession({
             name,
             workingDirectory,
@@ -149,6 +151,7 @@ export async function importIntoNewSession(sessionMeta, options = {}, { fallback
             },
         });
         const newSessionId = createdSession.sessionId;
+        importRpcAttempted = true;
         await createdSession.rpc.history.importConversation({ events });
         committed = true;
 
@@ -192,18 +195,24 @@ export async function importIntoNewSession(sessionMeta, options = {}, { fallback
             warnings,
         };
     } catch (err) {
-        // Clean up empty orphan session only if history commit did not complete.
-        if (createdSession && !committed) {
+        primaryError = err;
+        // Only delete an empty orphan session when non-commit is confirmed (before RPC attempt or explicit JSON-RPC validation rejection).
+        // Do NOT delete on transport disconnect/timeout where the runtime may have already committed history.
+        const isConfirmedValidationRejection =
+            typeof err?.code === "number" && err.code !== -32000 && err.code !== -32603;
+        if (createdSession && !committed && (!importRpcAttempted || isConfirmedValidationRejection)) {
             await createdSession.disconnect().catch(() => {});
             await client.deleteSession(createdSession.sessionId).catch(() => {});
+        } else if (createdSession && !committed) {
+            err.message = `${err?.message || String(err)} (New session ${createdSession.sessionId} may have been created; check before retrying.)`;
         }
         throw err;
     } finally {
         try {
             await client.stop();
         } catch (stopErr) {
-            // Do not mask a committed import result on client shutdown failure.
-            if (!committed) throw stopErr;
+            // Never mask a committed import result or a primary error on client shutdown failure.
+            if (!committed && !primaryError) throw stopErr;
         }
     }
 }

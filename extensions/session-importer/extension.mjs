@@ -14,8 +14,8 @@ async function getImporter() {
     return import("./lib/importer.mjs");
 }
 
-async function importSessionByKey(key, options, { currentSessionId, fallbackCwd, logSession }) {
-    const target = await findSessionByKey(key, { currentSessionId });
+async function importSessionByKey(key, options, { currentSessionId, fallbackCwd, logSession, filePath = "" }) {
+    const target = await findSessionByKey(key, { currentSessionId, filePath });
     if (!target) {
         const err = new Error(`Session not found: ${key}`);
         err.statusCode = 404;
@@ -98,7 +98,10 @@ await joinSession({
                     let entry = instances.get(ctx.instanceId);
                     if (!entry) {
                         const started = await startCanvasServer({
-                            getCounts: async () => getSourceCounts(false),
+                            getCounts: async () => {
+                                const state = await loadImportState();
+                                return getSourceCounts(false, state.imported);
+                            },
                             getSessions: async (params) => {
                                 const state = await loadImportState();
                                 const page = await getSessionPage({
@@ -112,24 +115,25 @@ await joinSession({
                                     stateError: state.stateError || null,
                                 };
                             },
-                            getPreview: async (key) => {
-                                const target = await findSessionByKey(key, { currentSessionId: ctx.session.sessionId });
+                            getPreview: async (key, { filePath = "", signal } = {}) => {
+                                const target = await findSessionByKey(key, { currentSessionId: ctx.session.sessionId, filePath });
                                 if (!target) {
                                     const err = new Error(`Session not found: ${key}`);
                                     err.statusCode = 404;
                                     throw err;
                                 }
-                                return previewSession(target, { maxItems: 60 });
+                                return previewSession(target, { maxItems: 60, signal });
                             },
-                            importByKey: async (key, options) => {
+                            importByKey: async (key, options, { filePath = "" } = {}) => {
                                 return importSessionByKey(key, options, {
                                     currentSessionId: ctx.session.sessionId,
                                     fallbackCwd: ctx.workingDirectory,
                                     logSession: ctx.session,
+                                    filePath,
                                 });
                             },
-                            deleteByKey: async (key) => {
-                                const target = await findSessionByKey(key, { currentSessionId: ctx.session.sessionId });
+                            deleteByKey: async (key, { filePath = "" } = {}) => {
+                                const target = await findSessionByKey(key, { currentSessionId: ctx.session.sessionId, filePath });
                                 if (!target) {
                                     const err = new Error(`Session not found: ${key}`);
                                     err.statusCode = 404;

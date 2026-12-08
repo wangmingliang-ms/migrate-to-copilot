@@ -62,36 +62,54 @@ export async function loadImportState(statePath = DEFAULT_STATE_PATH) {
     }
 }
 
+function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err?.code === "EPERM";
+    }
+}
+
 async function acquireFileLock(lockPath) {
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
     await mkdir(dirname(lockPath), { recursive: true });
     while (true) {
         try {
             const handle = await open(lockPath, "wx");
-            await handle.writeFile(`${process.pid}:${Date.now()}`, "utf8");
-            await handle.close();
+            try {
+                await handle.writeFile(ownerToken, "utf8");
+            } finally {
+                await handle.close();
+            }
             return async () => {
+                // Ownership-safe release: only unlink if this writer still owns the lock.
                 try {
-                    await unlink(lockPath);
+                    const current = (await readFile(lockPath, "utf8")).trim();
+                    if (current === ownerToken) {
+                        await unlink(lockPath);
+                    }
                 } catch {
                     // Best-effort unlock.
                 }
             };
         } catch (err) {
             if (err?.code !== "EEXIST") throw err;
-            // Clear stale lock if holder crashed.
+            if (Date.now() >= deadline) {
+                throw new Error("Timed out waiting for session-importer state lock.");
+            }
+            // Only reclaim a lock if the owning PID is provably dead and the lock is past grace period.
             try {
-                const st = await stat(lockPath);
-                if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+                const [st, content] = await Promise.all([stat(lockPath), readFile(lockPath, "utf8")]);
+                const holderPid = Number.parseInt(content.split(":")[0], 10);
+                if (Date.now() - st.mtimeMs > 2_000 && Number.isInteger(holderPid) && !isPidAlive(holderPid)) {
                     await unlink(lockPath).catch(() => {});
                     continue;
                 }
             } catch {
-                // Lock disappeared; retry immediately.
-                continue;
-            }
-            if (Date.now() >= deadline) {
-                throw new Error("Timed out waiting for session-importer state lock.");
+                // Lock disappeared or unreadable; fall through to bounded backoff.
             }
             await new Promise((r) => setTimeout(r, 25 + Math.floor(Math.random() * 25)));
         }

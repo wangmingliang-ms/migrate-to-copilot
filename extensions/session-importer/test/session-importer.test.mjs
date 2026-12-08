@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { paginateEntries, parseSimpleYaml, classifyCopilotClient, stripWindowsExtendedPrefix, resolveCanonicalWorkspace } from "../lib/discovery.mjs";
 import { loadImportState, recordImport, isSafeSessionId } from "../lib/state.mjs";
 import { convertSessionToImportEvents, previewSession } from "../lib/converters.mjs";
-import { startCanvasServer } from "../lib/server.mjs";
+import { startCanvasServer, deleteSessionFiles } from "../lib/server.mjs";
 import { renderUiHtml } from "../lib/ui.mjs";
 
 test("paginateEntries does not skip sessions when page fills mid-batch", async () => {
@@ -157,7 +157,7 @@ test("resolveCanonicalWorkspace resolves linked worktree via Git commondir", () 
     }
 });
 
-test("converters honor untruncated maxToolOutputChars=0, report skippedLines, and stream preview", async () => {
+test("converters honor untruncated maxToolOutputChars=0, report all malformed lines, and stream preview", async () => {
     const dir = mkdtempSync(join(tmpdir(), "si-conv-"));
     const jsonlPath = join(dir, "session.jsonl");
     const bigOutput = "X".repeat(40_000);
@@ -165,6 +165,8 @@ test("converters honor untruncated maxToolOutputChars=0, report skippedLines, an
         const lines = [
             JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] } }),
             "{broken-json-line",
+            "not-even-starting-with-brace",
+            "12345",
             JSON.stringify({ type: "response_item", payload: { type: "function_call", id: "m1", call_id: "c1", name: "read", arguments: "{}" } }),
             JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: bigOutput } }),
         ];
@@ -174,14 +176,32 @@ test("converters honor untruncated maxToolOutputChars=0, report skippedLines, an
             { source: "codex", filePath: jsonlPath },
             { includeTools: true, maxToolOutputChars: 0 },
         );
-        assert.equal(res.skippedLines, 1);
+        assert.equal(res.skippedLines, 3);
         const comp = res.events.find((e) => e.type === "tool.execution_complete");
         assert.equal(comp.data.result.content.length, 40_000);
 
         const prev = await previewSession({ source: "codex", filePath: jsonlPath }, { maxItems: 2 });
-        assert.equal(prev.skippedLines, 1);
+        assert.equal(prev.skippedLines, 3);
         assert.equal(prev.preview.length, 2);
         assert.equal(prev.truncated, true);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("deleteSessionFiles rejects missing paths with 404 and outside-root paths with 400", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "si-del-"));
+    const filePath = join(dir, "outside.jsonl");
+    try {
+        writeFileSync(filePath, "{}\n", "utf8");
+        await assert.rejects(
+            () => deleteSessionFiles({ source: "codex", filePath }),
+            (err) => err?.statusCode === 400,
+        );
+        await assert.rejects(
+            () => deleteSessionFiles({ source: "codex", filePath: join(dir, "missing.jsonl") }),
+            (err) => err?.statusCode === 404,
+        );
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

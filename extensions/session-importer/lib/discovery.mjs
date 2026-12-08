@@ -56,12 +56,19 @@ export function stripWindowsExtendedPrefix(p) {
     return p.replace(/^\\\\\?\\/, "");
 }
 
+function stripTrailingSlashesKeepRoot(p) {
+    if (!p) return "";
+    // Keep Windows drive roots like "C:\" and POSIX root "/".
+    if (/^[a-zA-Z]:[\\/]+$/.test(p)) return p.slice(0, 2) + (process.platform === "win32" ? "\\" : "/");
+    if (/^[\\/]+$/.test(p)) return "/";
+    return p.replace(/[\\/]+$/, "");
+}
+
 function normalizeWorkspaceKey(cwd) {
     if (!cwd || typeof cwd !== "string") return "";
-    const trimmed = stripWindowsExtendedPrefix(cwd)
-        .replace(/[\\/]+$/, "")
+    const normalized = stripTrailingSlashesKeepRoot(stripWindowsExtendedPrefix(cwd))
         .replace(/\//g, process.platform === "win32" ? "\\" : "/");
-    return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
 function shortWorkspaceLabel(cwd) {
@@ -94,15 +101,22 @@ function verifyRepoRemoteMatches(repoDir, repository) {
     try {
         const cfgPath = join(repoDir, ".git", "config");
         if (!existsSync(cfgPath)) return false;
-        const cfg = readFileSync(cfgPath, "utf8").toLowerCase();
-        return cfg.includes(repository.toLowerCase());
+        const cfg = readFileSync(cfgPath, "utf8");
+        const target = repository.toLowerCase().replace(/\.git$/, "");
+        for (const line of cfg.split(/\r?\n/)) {
+            const m = line.match(/^\s*url\s*=\s*(.+)$/i);
+            if (!m) continue;
+            const url = m[1].trim().toLowerCase().replace(/\.git$/, "");
+            if (url.endsWith("/" + target) || url.endsWith(":" + target)) return true;
+        }
+        return false;
     } catch {
         return false;
     }
 }
 
 export function resolveCanonicalWorkspace(cwd, repository = "") {
-    const cleanCwd = stripWindowsExtendedPrefix(cwd || "").replace(/[\\/]+$/, "");
+    const cleanCwd = stripTrailingSlashesKeepRoot(stripWindowsExtendedPrefix(cwd || ""));
     const cacheKey = `${normalizeWorkspaceKey(cleanCwd)}|${(repository || "").toLowerCase()}`;
     if (workspaceResolveCache.has(cacheKey)) return workspaceResolveCache.get(cacheKey);
 
@@ -172,9 +186,8 @@ export function resolveCanonicalWorkspace(cwd, repository = "") {
             const repoName = wtMatch[1];
             const home = homedir();
             const candidates = [join(home, "workspace", repoName), join(home, "Workspace", repoName)].filter((p) => existsSync(p));
-            const verified = repository
-                ? candidates.find((p) => verifyRepoRemoteMatches(p, repository))
-                : (candidates.length === 1 ? candidates[0] : null);
+            // Only merge a deleted worktree into a local checkout when repository remote identity is corroborated.
+            const verified = repository ? candidates.find((p) => verifyRepoRemoteMatches(p, repository)) : null;
             workspacePath = verified || (repository ? `repo:${repository}` : cleanCwd);
         } else if (repository) {
             const repoName = repository.split("/").pop();
@@ -436,7 +449,8 @@ async function readCopilotLightMeta(item) {
     const cwd = stripWindowsExtendedPrefix(meta.cwd || meta.git_root || "");
     const repository = meta.repository || "";
     const ws = resolveCanonicalWorkspace(cwd, repository);
-    const updatedAtMs = Math.max(item.mtimeMs, meta.updated_at ? Date.parse(meta.updated_at) || 0 : 0);
+    // Use the exact same events.jsonl mtimeMs used for catalog sorting so global newest-first order is consistent.
+    const updatedAtMs = item.mtimeMs;
     return { meta, clientName, source, sourceLabel, cwd, repository, ws, updatedAtMs };
 }
 
@@ -451,11 +465,14 @@ function buildWorkspaceList(wsMap) {
     );
 }
 
-function startBackgroundCounts(entries, snapshotId) {
+function startBackgroundCounts(entries, snapshotId, imported = {}) {
     if (countsState.snapshotId === snapshotId && (countsState.ready || countsState.scanning)) return;
     const baseCounts = emptyCounts();
     const nonCopilotEntries = [];
     const copilotEntries = [];
+    const importedTargetIds = new Set(
+        Object.values(imported || {}).map((r) => r?.targetSessionId).filter(Boolean)
+    );
     for (const e of entries) {
         if (e.kind === "codex" || e.kind === "claude") nonCopilotEntries.push(e);
         else copilotEntries.push(e);
@@ -485,13 +502,13 @@ function startBackgroundCounts(entries, snapshotId) {
         };
 
         // Hydrate Codex & Claude entries so only unique, non-subagent sessions are counted.
-        const seenNonCopilot = new Set();
+        const seenKeys = new Set();
         for (let i = 0; i < nonCopilotEntries.length; i += 16) {
             if (countsState.snapshotId !== snapshotId) return;
             const res = await Promise.all(nonCopilotEntries.slice(i, i + 16).map(hydrateEntry));
             for (const s of res) {
-                if (!s || seenNonCopilot.has(s.key)) continue;
-                seenNonCopilot.add(s.key);
+                if (!s || seenKeys.has(s.key)) continue;
+                seenKeys.add(s.key);
                 tally[s.source] = (tally[s.source] || 0) + 1;
                 if (s.workspaceKey) {
                     addWs({
@@ -508,14 +525,19 @@ function startBackgroundCounts(entries, snapshotId) {
             countsState.workspaces = buildWorkspaceList(wsMap);
         }
 
-        // Count Copilot entries using the exact same readCopilotLightMeta authority as list hydration.
+        // Count Copilot entries using the exact same readCopilotLightMeta + deduplication + imported-target exclusion as pagination.
         for (let i = 0; i < copilotEntries.length; i += BATCH) {
             if (countsState.snapshotId !== snapshotId) return;
-            await Promise.all(copilotEntries.slice(i, i + BATCH).map(async (e) => {
-                const info = await readCopilotLightMeta(e);
+            const infos = await Promise.all(copilotEntries.slice(i, i + BATCH).map(async (e) => ({ e, info: await readCopilotLightMeta(e) })));
+            for (const { e, info } of infos) {
+                const sessionId = info.meta.id || e.id;
+                const key = makeSessionKey(info.source, sessionId);
+                if (seenKeys.has(key)) continue;
+                if (info.source === "copilot-sdk" && importedTargetIds.has(sessionId)) continue;
+                seenKeys.add(key);
                 tally[info.source] = (tally[info.source] || 0) + 1;
                 addWs(info.ws, info.updatedAtMs);
-            }));
+            }
             if (countsState.snapshotId === snapshotId) {
                 countsState.counts = { ...tally };
                 countsState.workspaces = buildWorkspaceList(wsMap);
@@ -535,7 +557,7 @@ function startBackgroundCounts(entries, snapshotId) {
     });
 }
 
-async function getCatalog(force = false, requestedSnapshotId = 0) {
+async function getCatalog(force = false, requestedSnapshotId = 0, imported = {}) {
     if (!force && requestedSnapshotId && snapshots.has(requestedSnapshotId)) {
         return { snapshotId: requestedSnapshotId, ...snapshots.get(requestedSnapshotId) };
     }
@@ -555,19 +577,20 @@ async function getCatalog(force = false, requestedSnapshotId = 0) {
     const snapshotId = ++snapshotSeq;
     catalogCache = { snapshotId, at: now, entries, warnings };
     setBounded(snapshots, snapshotId, { entries, warnings }, MAX_SNAPSHOTS);
-    startBackgroundCounts(entries, snapshotId);
+    startBackgroundCounts(entries, snapshotId, imported);
     return catalogCache;
 }
 
 export function invalidateCatalog() {
-    catalogCache = { snapshotId: catalogCache.snapshotId, at: 0, entries: [] };
+    catalogCache = { snapshotId: catalogCache.snapshotId, at: 0, entries: [], warnings: [] };
+    snapshots.clear();
     countsState.snapshotId = 0;
     countsState.ready = false;
     countsState.scanning = false;
 }
 
-export async function getSourceCounts(force = false) {
-    await getCatalog(force);
+export async function getSourceCounts(force = false, imported = {}) {
+    await getCatalog(force, 0, imported);
     return {
         snapshotId: countsState.snapshotId,
         counts: { ...countsState.counts },
@@ -910,8 +933,23 @@ export async function getSessionPage({
     currentSessionId = "",
     force = false,
 } = {}) {
+    if (cursor > 0 && !force && snapshotId > 0 && !snapshots.has(snapshotId)) {
+        const fresh = await getCatalog(false, 0, imported);
+        return {
+            snapshotExpired: true,
+            sessions: [],
+            nextCursor: 0,
+            hasMore: false,
+            snapshotId: fresh.snapshotId,
+            sourceCounts: { ...countsState.counts },
+            workspaces: countsState.workspaces,
+            countsReady: countsState.ready,
+            countsError: countsState.error,
+            warnings: fresh.warnings,
+        };
+    }
     const useSnapshot = cursor > 0 && !force ? snapshotId : 0;
-    const catalog = await getCatalog(force, useSnapshot);
+    const catalog = await getCatalog(force, useSnapshot, imported);
     const page = await paginateEntries(catalog.entries, hydrateEntry, {
         cursor,
         limit,
@@ -935,22 +973,22 @@ export async function getSessionPage({
     };
 }
 
-export async function findSessionByKey(key, { currentSessionId = "" } = {}) {
+export async function findSessionByKey(key, { currentSessionId = "", filePath = "" } = {}) {
     const colon = key.indexOf(":");
     const source = colon > 0 ? key.slice(0, colon) : "all";
-    const targetId = colon > 0 ? key.slice(colon + 1) : key;
     const catalog = await getCatalog(false);
 
-    // Always resolve against the active catalog so deleted or replaced files never return stale cache entries.
-    for (const entry of catalog.entries) {
-        if (!matchesSourceFast(entry.kind, source)) continue;
-        if (entry.id === targetId || entry.filePath.includes(targetId)) {
-            const s = await hydrateEntry(entry);
-            if (s && s.key === key) {
-                return { ...s, isCurrent: Boolean(currentSessionId && s.sessionId === currentSessionId) };
-            }
-        }
+    // If caller supplied an exact filePath (from the displayed row), match that exact entry first so duplicate IDs never cross-target.
+    if (filePath) {
+        const normTarget = process.platform === "win32" ? filePath.toLowerCase() : filePath;
+        const exact = catalog.entries.find((e) => (process.platform === "win32" ? e.filePath.toLowerCase() : e.filePath) === normTarget);
+        if (!exact) return null;
+        const s = await hydrateEntry(exact);
+        if (!s || s.key !== key) return null;
+        return { ...s, isCurrent: Boolean(currentSessionId && s.sessionId === currentSessionId) };
     }
+
+    // Otherwise resolve in strict catalog order (identical to pagination order) so the authoritative representative always matches the list.
     for (const entry of catalog.entries) {
         if (!matchesSourceFast(entry.kind, source)) continue;
         const s = await hydrateEntry(entry);

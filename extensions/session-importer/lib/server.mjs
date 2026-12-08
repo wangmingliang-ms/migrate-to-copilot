@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { dirname, resolve, sep } from "node:path";
 import { homedir } from "node:os";
-import { rm } from "node:fs/promises";
+import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import { renderUiHtml } from "./ui.mjs";
 
 const ALLOWED_SESSION_ROOTS = [
@@ -12,49 +12,152 @@ const ALLOWED_SESSION_ROOTS = [
     resolve(homedir(), ".copilot", "session-state"),
 ];
 
-function isUnderAllowedRoot(targetPath) {
-    const abs = resolve(targetPath);
-    const norm = process.platform === "win32" ? abs.toLowerCase() : abs;
-    return ALLOWED_SESSION_ROOTS.some((root) => {
-        const r = process.platform === "win32" ? root.toLowerCase() : root;
-        return norm.startsWith(r + sep);
+function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err?.code === "EPERM";
+    }
+}
+
+async function isUnderAllowedRootReal(targetPath) {
+    if (typeof targetPath !== "string" || !targetPath) return false;
+    let realTarget;
+    try {
+        // Resolve the real parent directory and the target (without following a final symlink) so symlinks cannot escape.
+        const st = await lstat(targetPath);
+        const realParent = await realpath(dirname(resolve(targetPath)));
+        realTarget = st.isSymbolicLink() ? resolve(realParent, resolve(targetPath).split(/[\\/]/).pop()) : await realpath(targetPath);
+    } catch {
+        return false;
+    }
+    const normTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+    for (const root of ALLOWED_SESSION_ROOTS) {
+        let realRoot;
+        try {
+            realRoot = await realpath(root);
+        } catch {
+            continue;
+        }
+        const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+        if (normTarget.startsWith(normRoot + sep)) return true;
+    }
+    return false;
+}
+
+function spawnAndObserve(cmd, args, { label, timeoutMs = 1500 }) {
+    return new Promise((resolvePromise, rejectPromise) => {
+        let settled = false;
+        let timer = null;
+        const finish = (err, result) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (err) rejectPromise(err);
+            else resolvePromise(result);
+        };
+
+        let child;
+        try {
+            child = spawn(cmd, args, { stdio: "ignore", windowsHide: true });
+        } catch (err) {
+            finish(new Error(`Failed to launch ${cmd}: ${err?.message || String(err)}`));
+            return;
+        }
+
+        timer = setTimeout(() => {
+            child.unref?.();
+            finish(null, { uncertain: true });
+        }, timeoutMs);
+
+        child.on("error", (err) => {
+            finish(new Error(`Failed to launch ${cmd}: ${err?.message || String(err)}`));
+        });
+        child.on("exit", (code, signal) => {
+            if (signal) {
+                finish(new Error(`${cmd} terminated by signal ${signal} while ${label}.`));
+            } else if (code === 0) {
+                finish(null, { uncertain: false });
+            } else {
+                finish(new Error(`${cmd} exited with code ${code} while ${label}.`));
+            }
+        });
     });
 }
 
-export function revealInFileExplorer(filePath) {
-    if (typeof filePath !== "string" || !filePath || !isUnderAllowedRoot(filePath)) {
-        const err = new Error("Path is outside allowed session directories.");
+export async function revealInFileExplorer(filePath) {
+    if (!(await isUnderAllowedRootReal(filePath))) {
+        const err = new Error("Path does not exist or is outside allowed session directories.");
         err.statusCode = 400;
         throw err;
     }
-    const abs = resolve(filePath);
+    const abs = await realpath(filePath);
     if (process.platform === "win32") {
-        const child = spawn("explorer.exe", [`/select,${abs}`], { detached: true, stdio: "ignore" });
-        child.unref();
-    } else if (process.platform === "darwin") {
-        const child = spawn("open", ["-R", abs], { detached: true, stdio: "ignore" });
-        child.unref();
-    } else {
-        const child = spawn("xdg-open", [dirname(abs)], { detached: true, stdio: "ignore" });
-        child.unref();
+        return spawnAndObserve("explorer.exe", [`/select,${abs}`], { label: "opening File Explorer" });
+    }
+    if (process.platform === "darwin") {
+        return spawnAndObserve("open", ["-R", abs], { label: "opening Finder" });
+    }
+    return spawnAndObserve("xdg-open", [dirname(abs)], { label: "opening file manager" });
+}
+
+async function assertCopilotDirNotInUse(dirPath) {
+    let entries;
+    try {
+        entries = await readdir(dirPath);
+    } catch {
+        return;
+    }
+    for (const name of entries) {
+        const m = name.match(/^inuse\.(\d+)\.(lock|hold)$/i);
+        if (m) {
+            const pid = Number.parseInt(m[1], 10);
+            if (isPidAlive(pid)) {
+                const err = new Error(`Refusing to delete active Copilot session (in use by PID ${pid}).`);
+                err.statusCode = 409;
+                throw err;
+            }
+        }
     }
 }
 
 export async function deleteSessionFiles(sessionMeta) {
     const filePath = sessionMeta?.filePath;
-    if (typeof filePath !== "string" || !filePath || !isUnderAllowedRoot(filePath)) {
-        const err = new Error("Refusing to delete path outside allowed session directories.");
+    if (typeof filePath !== "string" || !filePath) {
+        const err = new Error("Missing session file path.");
         err.statusCode = 400;
         throw err;
     }
     const isCopilotDir = typeof sessionMeta.source === "string" && sessionMeta.source.startsWith("copilot-");
     const target = isCopilotDir ? dirname(resolve(filePath)) : resolve(filePath);
-    if (!isUnderAllowedRoot(target)) {
-        const err = new Error("Refusing to delete root session directory.");
+
+    let st;
+    try {
+        st = await lstat(target);
+    } catch (err) {
+        if (err?.code === "ENOENT") {
+            const notFound = new Error("Session file no longer exists on disk.");
+            notFound.statusCode = 404;
+            throw notFound;
+        }
+        throw err;
+    }
+    if (st.isSymbolicLink()) {
+        const err = new Error("Refusing to delete symbolic link target.");
         err.statusCode = 400;
         throw err;
     }
-    await rm(target, { recursive: isCopilotDir, force: true });
+    if (!(await isUnderAllowedRootReal(target))) {
+        const err = new Error("Refusing to delete path outside allowed session directories.");
+        err.statusCode = 400;
+        throw err;
+    }
+    if (isCopilotDir) {
+        await assertCopilotDirNotInUse(target);
+    }
+    await rm(target, { recursive: isCopilotDir, force: false });
     return { deletedPath: target };
 }
 
@@ -78,7 +181,6 @@ export function openDeepLink(url) {
     let cmd;
     let args;
     if (process.platform === "win32") {
-        // PowerShell Start-Process avoids cmd.exe metacharacter parsing while still using ShellExecute.
         cmd = "powershell.exe";
         args = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "Start-Process", "-FilePath", url];
     } else if (process.platform === "darwin") {
@@ -89,38 +191,7 @@ export function openDeepLink(url) {
         args = [url];
     }
 
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (err) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (err) reject(err);
-            else resolve();
-        };
-
-        let child;
-        try {
-            child = spawn(cmd, args, { stdio: "ignore", windowsHide: true });
-        } catch (err) {
-            finish(new Error(`Failed to launch ${cmd}: ${err?.message || String(err)}`));
-            return;
-        }
-
-        // Detached GUI openers may stay alive briefly; resolve once launched without immediate error.
-        const timer = setTimeout(() => {
-            child.unref?.();
-            finish(null);
-        }, 1500);
-
-        child.on("error", (err) => {
-            finish(new Error(`Failed to launch ${cmd}: ${err?.message || String(err)}`));
-        });
-        child.on("exit", (code) => {
-            if (code === 0 || code === null) finish(null);
-            else finish(new Error(`${cmd} exited with code ${code} while opening deep link.`));
-        });
-    });
+    return spawnAndObserve(cmd, args, { label: "opening deep link" });
 }
 
 function sendJson(res, status, data) {
@@ -226,31 +297,34 @@ export async function startCanvasServer({ getSessions, getCounts, getPreview, im
             }
             if (req.method === "GET" && url.pathname === "/api/preview") {
                 const key = url.searchParams.get("key") || "";
-                const payload = await getPreview(key);
-                sendJson(res, 200, payload);
+                const filePath = url.searchParams.get("filePath") || "";
+                const controller = new AbortController();
+                res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+                const payload = await getPreview(key, { filePath, signal: controller.signal });
+                if (!controller.signal.aborted) sendJson(res, 200, payload);
                 return;
             }
             if (req.method === "POST" && url.pathname === "/api/import") {
                 const body = await readJsonBody(req);
-                const payload = await importByKey(body.key, body.options || {});
+                const payload = await importByKey(body.key, body.options || {}, { filePath: body.filePath || "" });
                 sendJson(res, 200, payload);
                 return;
             }
             if (req.method === "POST" && url.pathname === "/api/open-deeplink") {
                 const body = await readJsonBody(req);
-                await openDeepLink(body.url);
-                sendJson(res, 200, { ok: true, url: body.url });
+                const outcome = await openDeepLink(body.url);
+                sendJson(res, 200, { ok: true, url: body.url, uncertain: Boolean(outcome?.uncertain) });
                 return;
             }
             if (req.method === "POST" && url.pathname === "/api/reveal-file") {
                 const body = await readJsonBody(req);
-                revealInFileExplorer(body.filePath);
+                await revealInFileExplorer(body.filePath);
                 sendJson(res, 200, { ok: true });
                 return;
             }
             if (req.method === "POST" && url.pathname === "/api/delete-session") {
                 const body = await readJsonBody(req);
-                const payload = await deleteByKey(body.key);
+                const payload = await deleteByKey(body.key, { filePath: body.filePath || "" });
                 sendJson(res, 200, payload);
                 return;
             }
