@@ -833,7 +833,7 @@ function matchesSourceFast(entryKind, sourceFilter) {
 
 function matchesSessionFilters(session, { source = "all", cwd = "", q = "", hideCopilotApp = true, hideImported = false, imported = {}, importedTargetIds = null }) {
     if (hideCopilotApp && session.source === "copilot-app") return false;
-    // Hide Copilot SDK sessions that were created by session-importer itself (already linked on the original row).
+    // Hide Copilot SDK sessions that were created by migrate-to-copilot itself (already linked on the original row).
     if (importedTargetIds && session.source === "copilot-sdk" && importedTargetIds.has(session.sessionId)) return false;
     if (hideImported && imported[session.key]) return false;
     if (source !== "all" && session.source !== source) return false;

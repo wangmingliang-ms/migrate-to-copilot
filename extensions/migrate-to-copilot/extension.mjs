@@ -1,4 +1,4 @@
-// Extension: session-importer
+// Extension: migrate-to-copilot
 // Browse, group, preview, and import sessions from Codex, Claude Code, and Copilot CLI/SDK into a new GitHub Copilot session via importConversation.
 
 import { joinSession, createCanvas, CanvasError } from "@microsoft/copilot-sdk/extension";

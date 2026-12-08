@@ -176,7 +176,7 @@ export async function importIntoNewSession(sessionMeta, options = {}, { fallback
 
         try {
             await logSession?.log?.(
-                `[session-importer] Created new Copilot session ${newSessionId} ("${name}") with ${summary.totalEvents} imported events from ${sessionMeta.sourceLabel} (${sessionMeta.sessionId}).`,
+                `[migrate-to-copilot] Created new Copilot session ${newSessionId} ("${name}") with ${summary.totalEvents} imported events from ${sessionMeta.sourceLabel} (${sessionMeta.sessionId}).`,
                 { level: "info", ephemeral: false },
             );
         } catch {

@@ -498,7 +498,7 @@ function isSafeSessionId(id) {
 }
 
 function apiFetch(url, opts = {}) {
-  const headers = Object.assign({ "X-Session-Importer-Token": API_TOKEN }, opts.headers || {});
+  const headers = Object.assign({ "X-Migrate-To-Copilot-Token": API_TOKEN }, opts.headers || {});
   return fetch(url, Object.assign({}, opts, { headers }));
 }
 

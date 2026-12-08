@@ -98,7 +98,7 @@ test("startCanvasServer enforces capability token, Origin, and JSON Content-Type
         // API with bad Origin -> 403
         const badOrigin = await fetch(`${origin}/api/counts`, {
             headers: {
-                "X-Session-Importer-Token": started.token,
+                "X-Migrate-To-Copilot-Token": started.token,
                 Origin: "https://evil.example",
             },
         });
@@ -108,7 +108,7 @@ test("startCanvasServer enforces capability token, Origin, and JSON Content-Type
         const badCt = await fetch(`${origin}/api/import`, {
             method: "POST",
             headers: {
-                "X-Session-Importer-Token": started.token,
+                "X-Migrate-To-Copilot-Token": started.token,
                 "Content-Type": "text/plain",
             },
             body: "{}",
@@ -117,7 +117,7 @@ test("startCanvasServer enforces capability token, Origin, and JSON Content-Type
 
         // Valid API call -> 200
         const okApi = await fetch(`${origin}/api/counts`, {
-            headers: { "X-Session-Importer-Token": started.token },
+            headers: { "X-Migrate-To-Copilot-Token": started.token },
         });
         assert.equal(okApi.status, 200);
     } finally {

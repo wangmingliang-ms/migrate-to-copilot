@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 
-const DEFAULT_STATE_PATH = join(homedir(), ".copilot", "session-importer-state.json");
+const DEFAULT_STATE_PATH = join(homedir(), ".copilot", "migrate-to-copilot-state.json");
 const SAFE_SESSION_ID_RE = /^[0-9a-zA-Z_-]{1,128}$/;
 const LOCK_STALE_MS = 10_000;
 const LOCK_TIMEOUT_MS = 5_000;
@@ -36,7 +36,7 @@ function sanitizeRecord(raw) {
 function parseStateJson(rawText) {
     const parsed = JSON.parse(rawText);
     if (!parsed || typeof parsed !== "object" || !parsed.imported || typeof parsed.imported !== "object") {
-        throw new Error("Invalid session-importer state file format.");
+        throw new Error("Invalid migrate-to-copilot state file format.");
     }
     const imported = {};
     for (const [k, v] of Object.entries(parsed.imported)) {
@@ -98,7 +98,7 @@ async function acquireFileLock(lockPath) {
         } catch (err) {
             if (err?.code !== "EEXIST") throw err;
             if (Date.now() >= deadline) {
-                throw new Error("Timed out waiting for session-importer state lock.");
+                throw new Error("Timed out waiting for migrate-to-copilot state lock.");
             }
             // Only reclaim a lock if the owning PID is provably dead and the lock is past grace period.
             try {

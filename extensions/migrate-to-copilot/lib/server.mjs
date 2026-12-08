@@ -269,7 +269,7 @@ export async function startCanvasServer({ getSessions, getCounts, getPreview, im
             }
 
             // All API routes require the per-instance capability token header.
-            const apiToken = String(req.headers["x-session-importer-token"] || "");
+            const apiToken = String(req.headers["x-migrate-to-copilot-token"] || "");
             if (!safeTokenEquals(apiToken, token)) {
                 sendJson(res, 401, { error: "Unauthorized" });
                 return;
