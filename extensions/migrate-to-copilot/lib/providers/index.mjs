@@ -9,13 +9,11 @@ import * as codebuddy from "./codebuddy.mjs";
 import * as opencode from "./opencode.mjs";
 import * as cline from "./cline.mjs";
 import * as rooCode from "./roo-code.mjs";
-import { convertAnthropicMessagesJson, hydrateClineFamily, indexClineFamily } from "./cline-family.mjs";
-export { uriToLocalPath, stripWindowsExtendedPrefix } from "./shared.mjs";
-export { classifyCopilotClient, parseSimpleYaml } from "./copilot.mjs";
 
-export const CORE_PROVIDERS = [codex, claude, copilot];
-
-export const EXTRA_PROVIDERS = [
+const PROVIDERS = [
+    codex,
+    claude,
+    copilot,
     cursor,
     gemini,
     antigravity,
@@ -26,29 +24,18 @@ export const EXTRA_PROVIDERS = [
     rooCode,
 ];
 
-export const ALL_PROVIDERS = [...CORE_PROVIDERS, ...EXTRA_PROVIDERS];
-export const EXTRA_PROVIDER_IDS = EXTRA_PROVIDERS.map((p) => p.id);
+const providerByKind = new Map(PROVIDERS.map((p) => [p.id, p]));
+const providerBySource = new Map();
+for (const p of PROVIDERS) {
+    for (const s of p.sources) providerBySource.set(s, p);
+}
 
-const providerById = new Map(ALL_PROVIDERS.map((p) => [p.id, p]));
+export const ALL_SOURCES = PROVIDERS.flatMap((p) => p.sources);
 
 export function getAllSessionRoots() {
     const deleteRoots = [];
     const revealRoots = [];
-    for (const provider of ALL_PROVIDERS) {
-        const roots = provider.getRoots();
-        deleteRoots.push(...roots.deleteRoots);
-        revealRoots.push(...roots.revealRoots);
-    }
-    return {
-        deleteRoots: [...new Set(deleteRoots)],
-        revealRoots: [...new Set([...deleteRoots, ...revealRoots])],
-    };
-}
-
-export function getExtraSessionRoots() {
-    const deleteRoots = [];
-    const revealRoots = [];
-    for (const provider of EXTRA_PROVIDERS) {
+    for (const provider of PROVIDERS) {
         const roots = provider.getRoots();
         deleteRoots.push(...roots.deleteRoots);
         revealRoots.push(...roots.revealRoots);
@@ -60,18 +47,12 @@ export function getExtraSessionRoots() {
 }
 
 export async function indexAllProviders(warnings = []) {
-    const results = await Promise.all([
-        codex.index(warnings),
-        claude.index(warnings),
-        copilot.index(warnings),
-        ...EXTRA_PROVIDERS.map((p) => p.index()),
-    ]);
+    const results = await Promise.all(PROVIDERS.map((p) => p.index({ warnings })));
     return results.flat();
 }
 
-export async function hydrateProviderEntry(item, resolveCanonicalWorkspace) {
-    if (item.kind === "copilot") return copilot.hydrate(item, resolveCanonicalWorkspace);
-    const provider = providerById.get(item.kind);
+export async function hydrateProviderEntry(item) {
+    const provider = providerByKind.get(item.kind);
     return provider ? provider.hydrate(item) : null;
 }
 
@@ -79,39 +60,14 @@ export async function readCopilotLightMeta(item, resolveCanonicalWorkspace) {
     return copilot.readLightMeta(item, resolveCanonicalWorkspace);
 }
 
-export function getCoreStreamer(source) {
-    if (source === "codex") return codex.streamRecords;
-    if (source === "claude") return claude.streamRecords;
-    if (typeof source === "string" && source.startsWith("copilot-")) return copilot.streamRecords;
-    return null;
+export async function streamProviderEvents(session, options, counters, emit, signal) {
+    const provider = providerBySource.get(session.source);
+    if (!provider) return;
+    return provider.streamEvents(session, options, counters, emit, signal);
 }
 
-export async function convertExtraSession(session, opts = {}) {
-    const provider = providerById.get(session.source);
-    return provider?.convert ? provider.convert(session, opts) : null;
+export function getProviderDeletePlan(sessionMeta) {
+    const provider = providerBySource.get(sessionMeta?.source);
+    if (provider?.getDeletePlan) return provider.getDeletePlan(sessionMeta);
+    return { kind: "files", paths: sessionMeta?.filePath ? [sessionMeta.filePath] : [] };
 }
-
-// Export individual adapters for direct unit testing with synthetic fixtures.
-export const extraProviderAdapters = {
-    indexGemini: gemini.index,
-    hydrateGemini: gemini.hydrate,
-    convertGemini: gemini.convert,
-    indexAntigravity: antigravity.index,
-    hydrateAntigravity: antigravity.hydrate,
-    convertAntigravity: antigravity.convert,
-    indexCodeBuddy: codebuddy.index,
-    hydrateCodeBuddy: codebuddy.hydrate,
-    convertCodeBuddy: codebuddy.convert,
-    indexOpenCode: opencode.index,
-    hydrateOpenCode: opencode.hydrate,
-    convertOpenCode: opencode.convert,
-    indexClineFamily,
-    hydrateClineFamily,
-    convertAnthropicMessagesJson,
-    indexCursor: cursor.index,
-    hydrateCursor: cursor.hydrate,
-    convertCursor: cursor.convert,
-    indexKiro: kiro.index,
-    hydrateKiro: kiro.hydrate,
-    convertKiro: kiro.convert,
-};

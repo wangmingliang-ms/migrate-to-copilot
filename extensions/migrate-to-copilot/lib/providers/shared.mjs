@@ -1,14 +1,16 @@
 import { createReadStream } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { join, sep } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 export const HEAD_BYTES = 256 * 1024;
-export const TAIL_BYTES = 32 * 1024;
+const TAIL_BYTES = 32 * 1024;
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
 const SQLITE_BUSY_TIMEOUT_MS = 2000;
+const SAFE_PATH_SEGMENT_RE = /^(?!\.{1,2}$)[^\\/:*?"<>|\u0000-\u001F]{1,200}$/;
 
 let sqlitePromise = null;
 async function getDatabaseSync() {
@@ -22,6 +24,76 @@ export async function openReadOnlySqlite(dbPath, timeout = SQLITE_BUSY_TIMEOUT_M
     const DatabaseSync = await getDatabaseSync();
     if (!DatabaseSync) return null;
     return new DatabaseSync(dbPath, { open: true, readOnly: true, timeout });
+}
+
+export function normalizeFsKey(p) {
+    if (typeof p !== "string") return "";
+    return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+export function isNetworkPath(p) {
+    return typeof p === "string" && (p.startsWith("\\\\") || p.startsWith("//"));
+}
+
+export function isPidAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err?.code === "EPERM";
+    }
+}
+
+export function isSafePathSegment(seg) {
+    return typeof seg === "string" && SAFE_PATH_SEGMENT_RE.test(seg);
+}
+
+export async function resolveRealRoots(roots) {
+    const out = [];
+    const seen = new Set();
+    for (const root of roots) {
+        if (typeof root !== "string" || !root) continue;
+        try {
+            const realRoot = await realpath(root);
+            const key = normalizeFsKey(realRoot);
+            if (!seen.has(key)) {
+                seen.add(key);
+                out.push({ realRoot, normRoot: key });
+            }
+        } catch {
+            // Root does not exist on this machine.
+        }
+    }
+    return out;
+}
+
+function isStrictlyUnderRoot(realTarget, realRoot) {
+    const rel = relative(normalizeFsKey(realRoot), normalizeFsKey(realTarget));
+    return Boolean(rel && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Validate that targetPath is not a symlink, matches the expected kind ("file" | "dir" | "any"),
+ * and resolves canonically inside one of the pre-resolved realRoots.
+ */
+export async function resolveConfinedPath(targetPath, realRoots, { kind = "file" } = {}) {
+    if (typeof targetPath !== "string" || !targetPath || !realRoots.length) return null;
+    try {
+        const st = await lstat(targetPath);
+        if (st.isSymbolicLink()) return null;
+        if (kind === "file" && !st.isFile()) return null;
+        if (kind === "dir" && !st.isDirectory()) return null;
+        const realTarget = await realpath(targetPath);
+        for (const { realRoot } of realRoots) {
+            if (isStrictlyUnderRoot(realTarget, realRoot)) {
+                return { realPath: realTarget, st };
+            }
+        }
+    } catch {
+        // Unreadable or missing.
+    }
+    return null;
 }
 
 export function uriToLocalPath(raw) {
@@ -85,49 +157,10 @@ export function getAppConfigBase(appName) {
     return join(homedir(), ".config", appName, "User");
 }
 
-export async function streamJsonl(filePath, onRecord, signal) {
-    const stream = createReadStream(filePath, { encoding: "utf8" });
-    const rl = createInterface({ input: stream, crlfDelay: Infinity });
-    let skippedLines = 0;
-    try {
-        for await (const line of rl) {
-            if (signal?.aborted) break;
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith("{")) continue;
-            try {
-                onRecord(JSON.parse(trimmed));
-            } catch {
-                skippedLines += 1;
-            }
-        }
-    } finally {
-        rl.close();
-        stream.destroy();
-    }
-    return { skippedLines };
-}
-
-export async function validateRealFileUnderRoot(filePath, root) {
-    if (typeof filePath !== "string" || !filePath) return null;
-    try {
-        const st = await lstat(filePath);
-        if (st.isSymbolicLink() || !st.isFile()) return null;
-        const realFile = await realpath(filePath);
-        const realRoot = await realpath(root);
-        const normFile = process.platform === "win32" ? realFile.toLowerCase() : realFile;
-        const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
-        if (normFile.startsWith(normRoot + sep)) return { realFile, st };
-    } catch {
-        // ignore unreadable/missing
-    }
-    return null;
-}
-
 export function stripWindowsExtendedPrefix(p) {
     if (typeof p !== "string") return "";
-    if (p.startsWith("\\\\?\\UNC\\")) return `\\\\${p.slice(8)}`;
-    if (p.startsWith("\\\\?\\")) return p.slice(4);
-    return p;
+    if (/^\\\\\?\\UNC\\/i.test(p)) return `\\\\${p.slice(8)}`;
+    return p.replace(/^\\\\\?\\/, "");
 }
 
 export async function collectFilesRecursive(dir, predicate, results = [], warnings = []) {
@@ -251,17 +284,102 @@ export async function streamJsonlStrict(filePath, onRecord, counters, signal) {
             try {
                 obj = JSON.parse(trimmed);
             } catch {
-                counters.skippedLines += 1;
+                if (counters) counters.skippedLines += 1;
                 continue;
             }
             if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-                counters.skippedLines += 1;
+                if (counters) counters.skippedLines += 1;
                 continue;
             }
             onRecord(obj);
         }
     } finally {
         if (signal) signal.removeEventListener("abort", onAbort);
+        rl.close();
         stream.destroy();
+    }
+}
+
+/**
+ * Shared Anthropic-style message emitter used by Claude Code, Cline, Roo Code, and CodeBuddy.
+ */
+export function emitAnthropicContentMessage(msg, { includeImages = false, fallbackMessageId = "", extractImages = null } = {}, counters, emit) {
+    const role = msg?.role;
+    const content = msg?.content;
+    if (role === "user") {
+        if (typeof content === "string") {
+            if (content.trim()) emit({ type: "user.message", data: { content } });
+            return;
+        }
+        if (!Array.isArray(content)) return;
+        const texts = [];
+        for (const block of content) {
+            if (!block || typeof block !== "object") continue;
+            if (block.type === "tool_result" && block.tool_use_id) {
+                const outText = stringifyOutput(block.content);
+                emit({
+                    type: "tool.execution_complete",
+                    data: block.is_error
+                        ? { toolCallId: block.tool_use_id, success: false, error: { message: outText || "Tool error" } }
+                        : { toolCallId: block.tool_use_id, success: true, result: { content: outText } },
+                });
+            } else if (block.type === "text" && typeof block.text === "string") {
+                texts.push(block.text);
+            }
+        }
+        const attachments = extractImages ? extractImages(content, includeImages, counters) : [];
+        const joined = texts.join("\n").trim();
+        if (joined || attachments.length > 0) {
+            emit({
+                type: "user.message",
+                data: {
+                    content: joined || "[image attachment]",
+                    ...(attachments.length > 0 ? { attachments } : {}),
+                },
+            });
+        }
+    } else if (role === "assistant") {
+        const model = msg.model && msg.model !== "<synthetic>" ? msg.model : undefined;
+        const texts = [];
+        const toolUses = [];
+        if (typeof content === "string") {
+            texts.push(content);
+        } else if (Array.isArray(content)) {
+            for (const block of content) {
+                if (!block || typeof block !== "object") continue;
+                if (block.type === "text" && typeof block.text === "string") {
+                    texts.push(block.text);
+                } else if ((block.type === "tool_use" || block.type === "function_call") && (block.id || block.call_id) && block.name) {
+                    const rawArgs = block.input !== undefined ? block.input : block.arguments;
+                    toolUses.push({
+                        toolCallId: block.id || block.call_id,
+                        name: block.name,
+                        ...(rawArgs !== undefined ? { arguments: safeJsonParse(rawArgs) } : {}),
+                    });
+                }
+            }
+        }
+        const joined = texts.join("\n").trim();
+        if (joined || toolUses.length > 0) {
+            emit({
+                type: "assistant.message",
+                data: {
+                    messageId: msg.id || fallbackMessageId || randomUUID(),
+                    content: joined,
+                    ...(model ? { model } : {}),
+                    ...(toolUses.length > 0 ? { toolRequests: toolUses } : {}),
+                },
+            });
+            for (const tu of toolUses) {
+                emit({
+                    type: "tool.execution_start",
+                    data: {
+                        toolCallId: tu.toolCallId,
+                        toolName: tu.name,
+                        ...(tu.arguments !== undefined ? { arguments: tu.arguments } : {}),
+                    },
+                });
+            }
+        }
     }
 }

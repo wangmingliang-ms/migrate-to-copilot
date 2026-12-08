@@ -4,9 +4,10 @@ import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { makeSessionKey } from "../state.mjs";
-import { cleanText, stringifyOutput, validateRealFileUnderRoot } from "./shared.mjs";
+import { cleanText, resolveConfinedPath, resolveRealRoots, stringifyOutput } from "./shared.mjs";
 
 export const id = "gemini";
+export const sources = ["gemini"];
 export const label = "Gemini CLI";
 
 export function getRoots() {
@@ -14,9 +15,14 @@ export function getRoots() {
     return { deleteRoots: [root], revealRoots: [root] };
 }
 
-export async function index(root = join(homedir(), ".gemini", "tmp")) {
+export function getDeletePlan(sessionMeta) {
+    return { kind: "files", paths: sessionMeta?.filePath ? [sessionMeta.filePath] : [] };
+}
+
+export async function index({ root = join(homedir(), ".gemini", "tmp") } = {}) {
+    const realRoots = await resolveRealRoots([root]);
+    if (!realRoots.length) return [];
     const out = [];
-    if (!existsSync(root)) return out;
     let projectDirs;
     try {
         projectDirs = await readdir(root, { withFileTypes: true });
@@ -35,9 +41,9 @@ export async function index(root = join(homedir(), ".gemini", "tmp")) {
         }
         for (const f of files) {
             if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".json")) continue;
-            const ok = await validateRealFileUnderRoot(join(chatsDir, f.name), root);
+            const ok = await resolveConfinedPath(join(chatsDir, f.name), realRoots, { kind: "file" });
             if (ok && ok.st.size > 0) {
-                out.push({ kind: id, filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
+                out.push({ kind: id, filePath: ok.realPath, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
             }
         }
     }
@@ -75,15 +81,15 @@ export async function hydrate(item) {
     };
 }
 
-export async function convert(session) {
+export async function streamEvents(session, _options, _counters, emit, signal) {
     const raw = JSON.parse(await readFile(session.filePath, "utf8"));
-    const rawEvents = [];
     const messages = Array.isArray(raw.messages) ? raw.messages : [];
     for (const m of messages) {
+        if (signal?.aborted) break;
         if (!m || typeof m !== "object") continue;
         if (m.type === "user") {
             const text = stringifyOutput(m.content);
-            if (text.trim()) rawEvents.push({ type: "user.message", data: { content: text } });
+            if (text.trim()) emit({ type: "user.message", data: { content: text } });
         } else if (m.type === "gemini" || m.type === "assistant") {
             const text = stringifyOutput(m.content);
             const toolCalls = Array.isArray(m.toolCalls) ? m.toolCalls : [];
@@ -93,7 +99,7 @@ export async function convert(session) {
                 ...(tc.args !== undefined ? { arguments: tc.args } : {}),
             }));
             if (text.trim() || toolRequests.length) {
-                rawEvents.push({
+                emit({
                     type: "assistant.message",
                     data: {
                         messageId: m.id || randomUUID(),
@@ -106,12 +112,12 @@ export async function convert(session) {
             for (let i = 0; i < toolCalls.length; i += 1) {
                 const tc = toolCalls[i];
                 const tr = toolRequests[i];
-                rawEvents.push({
+                emit({
                     type: "tool.execution_start",
                     data: { toolCallId: tr.toolCallId, toolName: tr.name, ...(tr.arguments !== undefined ? { arguments: tr.arguments } : {}) },
                 });
                 const ok = tc.status !== "error" && !tc.error;
-                rawEvents.push({
+                emit({
                     type: "tool.execution_complete",
                     data: ok
                         ? { toolCallId: tr.toolCallId, success: true, result: { content: stringifyOutput(tc.result ?? tc.resultDisplay ?? "") } }
@@ -120,5 +126,4 @@ export async function convert(session) {
             }
         }
     }
-    return { rawEvents, skippedLines: 0 };
 }

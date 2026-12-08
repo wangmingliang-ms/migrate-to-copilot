@@ -1,21 +1,22 @@
 import { readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
 import { makeSessionKey } from "../state.mjs";
 import {
     buildImageBlob,
     cleanText,
+    emitAnthropicContentMessage,
     extractTextFromBlocks,
     parseJsonLines,
     readHeadAndTail,
+    resolveConfinedPath,
+    resolveRealRoots,
     streamJsonlStrict,
-    stringifyOutput,
     stripWindowsExtendedPrefix,
-    validateRealFileUnderRoot,
 } from "./shared.mjs";
 
 export const id = "claude";
+export const sources = ["claude"];
 export const label = "Claude Code";
 
 export function getRoots() {
@@ -23,8 +24,13 @@ export function getRoots() {
     return { deleteRoots: [root], revealRoots: [root] };
 }
 
-export async function index(warnings = []) {
-    const root = join(homedir(), ".claude", "projects");
+export function getDeletePlan(sessionMeta) {
+    return { kind: "files", paths: sessionMeta?.filePath ? [sessionMeta.filePath] : [] };
+}
+
+export async function index({ warnings = [], root = join(homedir(), ".claude", "projects") } = {}) {
+    const realRoots = await resolveRealRoots([root]);
+    if (!realRoots.length) return [];
     let projectDirs = [];
     try {
         projectDirs = await readdir(root, { withFileTypes: true });
@@ -46,9 +52,9 @@ export async function index(warnings = []) {
         }
         for (const f of files) {
             if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl") || f.name.startsWith("agent-")) continue;
-            const ok = await validateRealFileUnderRoot(join(projPath, f.name), root);
+            const ok = await resolveConfinedPath(join(projPath, f.name), realRoots, { kind: "file" });
             if (ok && ok.st.size > 0) {
-                out.push({ kind: id, filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
+                out.push({ kind: id, filePath: ok.realPath, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
             }
         }
     }
@@ -133,92 +139,18 @@ function extractImagesFromClaudeBlocks(content, includeImages, counters) {
     return attachments;
 }
 
-export async function streamRecords(filePath, options, counters, emit, signal) {
-    await streamJsonlStrict(filePath, (rec) => {
+export async function streamEvents(session, options, counters, emit, signal) {
+    await streamJsonlStrict(session.filePath, (rec) => {
         if (rec.isSidechain || rec.isMeta) return;
         const msg = rec.message;
         if (!msg || typeof msg !== "object") return;
-
-        if (rec.type === "user" && msg.role === "user") {
-            const content = msg.content;
-            if (typeof content === "string") {
-                if (content.trim()) emit({ type: "user.message", data: { content } });
-                return;
-            }
-            if (!Array.isArray(content)) return;
-
-            const textParts = [];
-            for (const block of content) {
-                if (!block || typeof block !== "object") continue;
-                if (block.type === "tool_result" && block.tool_use_id) {
-                    const outText = stringifyOutput(block.content);
-                    const isErr = Boolean(block.is_error);
-                    emit({
-                        type: "tool.execution_complete",
-                        data: isErr
-                            ? { toolCallId: block.tool_use_id, success: false, error: { message: outText || "Tool error" } }
-                            : { toolCallId: block.tool_use_id, success: true, result: { content: outText } },
-                    });
-                } else if (block.type === "text" && typeof block.text === "string") {
-                    textParts.push(block.text);
-                }
-            }
-            const attachments = extractImagesFromClaudeBlocks(content, options.includeImages, counters);
-            const joined = textParts.join("\n").trim();
-            if (joined || attachments.length > 0) {
-                emit({
-                    type: "user.message",
-                    data: {
-                        content: joined || "[image attachment]",
-                        ...(attachments.length > 0 ? { attachments } : {}),
-                    },
-                });
-            }
-        } else if (rec.type === "assistant" && msg.role === "assistant") {
-            const content = msg.content;
-            const model = msg.model && msg.model !== "<synthetic>" ? msg.model : undefined;
-            const textParts = [];
-            const toolUses = [];
-
-            if (typeof content === "string") {
-                textParts.push(content);
-            } else if (Array.isArray(content)) {
-                for (const block of content) {
-                    if (!block || typeof block !== "object") continue;
-                    if (block.type === "text" && typeof block.text === "string") {
-                        textParts.push(block.text);
-                    } else if (block.type === "tool_use" && block.id && block.name) {
-                        toolUses.push({
-                            toolCallId: block.id,
-                            name: block.name,
-                            ...(block.input !== undefined ? { arguments: block.input } : {}),
-                        });
-                    }
-                }
-            }
-
-            const joined = textParts.join("\n").trim();
-            if (joined || toolUses.length > 0) {
-                emit({
-                    type: "assistant.message",
-                    data: {
-                        messageId: msg.id || rec.uuid || randomUUID(),
-                        content: joined,
-                        ...(model ? { model } : {}),
-                        ...(toolUses.length > 0 ? { toolRequests: toolUses } : {}),
-                    },
-                });
-                for (const tu of toolUses) {
-                    emit({
-                        type: "tool.execution_start",
-                        data: {
-                            toolCallId: tu.toolCallId,
-                            toolName: tu.name,
-                            ...(tu.arguments !== undefined ? { arguments: tu.arguments } : {}),
-                        },
-                    });
-                }
-            }
+        if ((rec.type === "user" && msg.role === "user") || (rec.type === "assistant" && msg.role === "assistant")) {
+            emitAnthropicContentMessage(
+                msg,
+                { includeImages: options.includeImages, fallbackMessageId: rec.uuid || "", extractImages: extractImagesFromClaudeBlocks },
+                counters,
+                emit,
+            );
         }
     }, counters, signal);
 }

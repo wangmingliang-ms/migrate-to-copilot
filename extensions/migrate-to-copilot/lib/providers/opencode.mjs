@@ -4,9 +4,17 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { makeSessionKey } from "../state.mjs";
-import { cleanText, openReadOnlySqlite, stringifyOutput, validateRealFileUnderRoot } from "./shared.mjs";
+import {
+    cleanText,
+    isSafePathSegment,
+    openReadOnlySqlite,
+    resolveConfinedPath,
+    resolveRealRoots,
+    stringifyOutput,
+} from "./shared.mjs";
 
 export const id = "opencode";
+export const sources = ["opencode"];
 export const label = "OpenCode";
 
 function getOpenCodeDataDirs() {
@@ -38,17 +46,29 @@ function getOpenCodeDbPath() {
 export function getRoots() {
     const dirs = getOpenCodeDataDirs();
     return {
-        deleteRoots: dirs.map((d) => resolve(d, "storage")),
+        deleteRoots: [],
         revealRoots: dirs.map((d) => resolve(d)),
     };
 }
 
+export function getDeletePlan() {
+    return {
+        kind: "unsupported",
+        reason: "Deleting OpenCode sessions is not supported to protect shared database and message storage.",
+    };
+}
+
 async function indexSqlite(dbPath = getOpenCodeDbPath()) {
-    if (!dbPath || !existsSync(dbPath)) return [];
+    if (!dbPath) return [];
+    const realRoots = await resolveRealRoots([dirname(resolve(dbPath))]);
+    const ok = await resolveConfinedPath(dbPath, realRoots, { kind: "file" });
+    if (!ok) return [];
+    const canonicalDbPath = ok.realPath;
+
     const out = [];
     let db;
     try {
-        db = await openReadOnlySqlite(dbPath);
+        db = await openReadOnlySqlite(canonicalDbPath);
         if (!db) return [];
         const rows = db.prepare("SELECT id, directory, title, time_created, time_updated, time_archived FROM session WHERE time_archived IS NULL").all();
         for (const row of rows) {
@@ -57,8 +77,7 @@ async function indexSqlite(dbPath = getOpenCodeDbPath()) {
                 kind: id,
                 isSqlite: true,
                 id: row.id,
-                dbPath,
-                filePath: dbPath,
+                filePath: canonicalDbPath,
                 title: cleanText(row.title || row.id, row.id),
                 cwd: row.directory || "",
                 size: 0,
@@ -74,12 +93,14 @@ async function indexSqlite(dbPath = getOpenCodeDbPath()) {
     return out;
 }
 
-export async function index(storageRoot = getOpenCodeStorageRoot(), dbPath = getOpenCodeDbPath()) {
+export async function index({ storageRoot = getOpenCodeStorageRoot(), dbPath = getOpenCodeDbPath() } = {}) {
     const out = [];
     const sqliteItems = await indexSqlite(dbPath);
     const sqliteIds = new Set(sqliteItems.map((i) => i.id));
     out.push(...sqliteItems);
 
+    const realRoots = await resolveRealRoots([storageRoot]);
+    if (!realRoots.length) return out;
     const sessRoot = join(storageRoot, "session");
     if (!existsSync(sessRoot)) return out;
     let projectDirs;
@@ -100,10 +121,10 @@ export async function index(storageRoot = getOpenCodeStorageRoot(), dbPath = get
         for (const f of files) {
             if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".json")) continue;
             const sessionId = basename(f.name, ".json");
-            if (sqliteIds.has(sessionId)) continue;
-            const ok = await validateRealFileUnderRoot(join(projPath, f.name), storageRoot);
+            if (!isSafePathSegment(sessionId) || sqliteIds.has(sessionId)) continue;
+            const ok = await resolveConfinedPath(join(projPath, f.name), realRoots, { kind: "file" });
             if (ok && ok.st.size > 0) {
-                out.push({ kind: id, isSqlite: false, id: sessionId, storageRoot, filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
+                out.push({ kind: id, isSqlite: false, id: sessionId, storageRoot: realRoots[0].realRoot, filePath: ok.realPath, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
             }
         }
     }
@@ -123,8 +144,7 @@ export async function hydrate(item) {
             repository: "",
             branch: "",
             model: "",
-            filePath: item.dbPath,
-            dbPath: item.dbPath,
+            filePath: item.filePath,
             isSqlite: true,
             deletable: false,
             fileSize: item.size,
@@ -134,7 +154,8 @@ export async function hydrate(item) {
         };
     }
     const raw = JSON.parse(await readFile(item.filePath, "utf8"));
-    const sessionId = raw.id || basename(item.filePath, ".json");
+    const fallbackId = basename(item.filePath, ".json");
+    const sessionId = isSafePathSegment(raw.id) ? raw.id : fallbackId;
     const updatedAtMs = raw.time?.updated || item.mtimeMs;
     const createdAt = raw.time?.created ? new Date(raw.time.created).toISOString() : new Date(updatedAtMs).toISOString();
     return {
@@ -151,6 +172,7 @@ export async function hydrate(item) {
         filePath: item.filePath,
         storageRoot: item.storageRoot,
         isSqlite: false,
+        deletable: false,
         fileSize: item.size,
         createdAt,
         updatedAt: new Date(updatedAtMs).toISOString(),
@@ -158,11 +180,11 @@ export async function hydrate(item) {
     };
 }
 
-function emitOpenCodeMessage(msgId, msg, parts, rawEvents) {
+function emitOpenCodeMessage(msgId, msg, parts, emit) {
     if (msg.role === "user") {
         const texts = parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text);
         const joined = texts.join("\n").trim();
-        if (joined) rawEvents.push({ type: "user.message", data: { content: joined } });
+        if (joined) emit({ type: "user.message", data: { content: joined } });
     } else if (msg.role === "assistant") {
         const texts = [];
         const toolParts = [];
@@ -177,7 +199,7 @@ function emitOpenCodeMessage(msgId, msg, parts, rawEvents) {
         }));
         const joined = texts.join("\n").trim();
         if (joined || toolRequests.length) {
-            rawEvents.push({
+            emit({
                 type: "assistant.message",
                 data: {
                     messageId: msgId,
@@ -190,12 +212,12 @@ function emitOpenCodeMessage(msgId, msg, parts, rawEvents) {
         for (let i = 0; i < toolParts.length; i += 1) {
             const tp = toolParts[i];
             const tr = toolRequests[i];
-            rawEvents.push({
+            emit({
                 type: "tool.execution_start",
                 data: { toolCallId: tr.toolCallId, toolName: tr.name, ...(tr.arguments !== undefined ? { arguments: tr.arguments } : {}) },
             });
             const ok = tp.state?.status !== "error" && !tp.state?.error;
-            rawEvents.push({
+            emit({
                 type: "tool.execution_complete",
                 data: ok
                     ? { toolCallId: tr.toolCallId, success: true, result: { content: stringifyOutput(tp.state?.output ?? "") } }
@@ -205,54 +227,77 @@ function emitOpenCodeMessage(msgId, msg, parts, rawEvents) {
     }
 }
 
-export async function convert(session) {
-    const rawEvents = [];
-    if (session.isSqlite || (session.dbPath && session.dbPath.endsWith(".db"))) {
-        const db = await openReadOnlySqlite(session.dbPath || session.filePath);
+export async function streamEvents(session, _options, _counters, emit, signal) {
+    if (session.isSqlite || (session.filePath && session.filePath.endsWith(".db"))) {
+        const db = await openReadOnlySqlite(session.filePath);
         if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
         try {
             const msgRows = db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC").all(session.sessionId);
             const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY time_created ASC, id ASC");
             for (const mr of msgRows) {
+                if (signal?.aborted) break;
                 let msg;
                 try { msg = JSON.parse(mr.data); } catch { continue; }
                 const parts = partStmt.all(mr.id).map((pr) => {
                     try { return JSON.parse(pr.data); } catch { return null; }
                 }).filter(Boolean);
-                emitOpenCodeMessage(mr.id, msg, parts, rawEvents);
+                emitOpenCodeMessage(mr.id, msg, parts, emit);
             }
         } finally {
             try { db.close(); } catch {}
         }
-        return { rawEvents, skippedLines: 0 };
+        return;
     }
 
+    if (!isSafePathSegment(session.sessionId)) return;
     const storageRoot = session.storageRoot || dirname(dirname(dirname(session.filePath)));
-    const msgDir = join(storageRoot, "message", session.sessionId);
-    if (!existsSync(msgDir)) return { rawEvents, skippedLines: 0 };
+    const realRoots = await resolveRealRoots([storageRoot]);
+    if (!realRoots.length) return;
 
-    const msgFiles = (await readdir(msgDir)).filter((f) => f.endsWith(".json")).sort();
+    const msgDirOk = await resolveConfinedPath(join(storageRoot, "message", session.sessionId), realRoots, { kind: "dir" });
+    if (!msgDirOk) return;
+
+    let msgEntries;
+    try {
+        msgEntries = await readdir(msgDirOk.realPath, { withFileTypes: true });
+    } catch {
+        return;
+    }
+    const msgFiles = msgEntries.filter((f) => f.isFile() && !f.isSymbolicLink() && f.name.endsWith(".json")).map((f) => f.name).sort();
     for (const mf of msgFiles) {
+        if (signal?.aborted) break;
+        const msgFileOk = await resolveConfinedPath(join(msgDirOk.realPath, mf), realRoots, { kind: "file" });
+        if (!msgFileOk) continue;
         let msg;
         try {
-            msg = JSON.parse(await readFile(join(msgDir, mf), "utf8"));
+            msg = JSON.parse(await readFile(msgFileOk.realPath, "utf8"));
         } catch {
             continue;
         }
-        const msgId = msg.id || basename(mf, ".json");
-        const partDir = join(storageRoot, "part", msgId);
+        const fallbackMsgId = basename(mf, ".json");
+        const msgId = isSafePathSegment(msg.id) ? msg.id : fallbackMsgId;
         const parts = [];
-        if (existsSync(partDir)) {
-            const pFiles = (await readdir(partDir)).filter((f) => f.endsWith(".json")).sort();
-            for (const pf of pFiles) {
+        if (isSafePathSegment(msgId)) {
+            const partDirOk = await resolveConfinedPath(join(storageRoot, "part", msgId), realRoots, { kind: "dir" });
+            if (partDirOk) {
+                let pEntries = [];
                 try {
-                    parts.push(JSON.parse(await readFile(join(partDir, pf), "utf8")));
+                    pEntries = await readdir(partDirOk.realPath, { withFileTypes: true });
                 } catch {
-                    // skip
+                    pEntries = [];
+                }
+                const pFiles = pEntries.filter((f) => f.isFile() && !f.isSymbolicLink() && f.name.endsWith(".json")).map((f) => f.name).sort();
+                for (const pf of pFiles) {
+                    const partFileOk = await resolveConfinedPath(join(partDirOk.realPath, pf), realRoots, { kind: "file" });
+                    if (!partFileOk) continue;
+                    try {
+                        parts.push(JSON.parse(await readFile(partFileOk.realPath, "utf8")));
+                    } catch {
+                        // skip
+                    }
                 }
             }
         }
-        emitOpenCodeMessage(msgId, msg, parts, rawEvents);
+        emitOpenCodeMessage(msgId, msg, parts, emit);
     }
-    return { rawEvents, skippedLines: 0 };
 }

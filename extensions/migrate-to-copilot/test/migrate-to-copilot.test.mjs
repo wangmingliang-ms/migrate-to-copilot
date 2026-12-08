@@ -5,12 +5,21 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { paginateEntries, findSessionInEntries, parseSimpleYaml, classifyCopilotClient, stripWindowsExtendedPrefix, resolveCanonicalWorkspace } from "../lib/discovery.mjs";
+import { paginateEntries, findSessionInEntries, resolveCanonicalWorkspace } from "../lib/discovery.mjs";
 import { loadImportState, recordImport, isSafeSessionId } from "../lib/state.mjs";
 import { convertSessionToImportEvents, previewSession } from "../lib/converters.mjs";
 import { startCanvasServer, deleteSessionFiles } from "../lib/server.mjs";
 import { renderUiHtml } from "../lib/ui.mjs";
-import { extraProviderAdapters, uriToLocalPath, getExtraSessionRoots } from "../lib/providers/index.mjs";
+import { getAllSessionRoots } from "../lib/providers/index.mjs";
+import { stripWindowsExtendedPrefix, uriToLocalPath } from "../lib/providers/shared.mjs";
+import { classifyCopilotClient, parseSimpleYaml } from "../lib/providers/copilot.mjs";
+import * as gemini from "../lib/providers/gemini.mjs";
+import * as antigravity from "../lib/providers/antigravity.mjs";
+import * as codebuddy from "../lib/providers/codebuddy.mjs";
+import * as opencode from "../lib/providers/opencode.mjs";
+import * as cline from "../lib/providers/cline.mjs";
+import * as cursor from "../lib/providers/cursor.mjs";
+import * as kiro from "../lib/providers/kiro.mjs";
 
 test("paginateEntries does not skip sessions when page fills mid-batch", async () => {
     const total = 56;
@@ -230,9 +239,9 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
                 { id: "a1", type: "gemini", content: "Checking docs", model: "gemini-2.5-pro", toolCalls: [{ id: "tc1", name: "read_file", args: { path: "a.js" }, result: "ok", status: "success" }] },
             ],
         }));
-        const gemItems = await extraProviderAdapters.indexGemini(join(dir, "gemini"));
+        const gemItems = await gemini.index({ root: join(dir, "gemini") });
         assert.equal(gemItems.length, 1);
-        const gemMeta = await extraProviderAdapters.hydrateGemini(gemItems[0]);
+        const gemMeta = await gemini.hydrate(gemItems[0]);
         assert.equal(gemMeta.model, "gemini-2.5-pro");
         const gemConv = await convertSessionToImportEvents(gemMeta, { includeTools: true });
         assert.equal(gemConv.events.length, 4);
@@ -244,9 +253,9 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
             JSON.stringify({ role: "user", content: "Build API", cwd: "/proj/api" }),
             JSON.stringify({ role: "assistant", content: "Done!", model: "gemini-3" }),
         ].join("\n"));
-        const agItems = await extraProviderAdapters.indexAntigravity(join(dir, "ag"));
+        const agItems = await antigravity.index({ root: join(dir, "ag") });
         assert.equal(agItems.length, 1);
-        const agMeta = await extraProviderAdapters.hydrateAntigravity(agItems[0]);
+        const agMeta = await antigravity.hydrate(agItems[0]);
         assert.equal(agMeta.title, "Build API");
         const agConv = await convertSessionToImportEvents(agMeta, { includeTools: true });
         assert.equal(agConv.events.length, 2);
@@ -259,8 +268,8 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
             JSON.stringify({ type: "function_call", call_id: "fc1", name: "Bash", arguments: "{\"cmd\":\"npm test\"}" }),
             JSON.stringify({ type: "function_call_result", call_id: "fc1", output: "all pass" }),
         ].join("\n"));
-        const cbItems = await extraProviderAdapters.indexCodeBuddy(join(dir, "cb"));
-        const cbMeta = await extraProviderAdapters.hydrateCodeBuddy(cbItems[0]);
+        const cbItems = await codebuddy.index({ root: join(dir, "cb") });
+        const cbMeta = await codebuddy.hydrate(cbItems[0]);
         const cbConv = await convertSessionToImportEvents(cbMeta, { includeTools: true });
         assert.equal(cbConv.events.length, 4);
 
@@ -275,8 +284,9 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
         await writeFile(join(ocRoot, "part", "msg_1", "prt_1.json"), JSON.stringify({ type: "text", text: "Fix button alignment" }));
         await writeFile(join(ocRoot, "message", "ses_1", "msg_2.json"), JSON.stringify({ id: "msg_2", role: "assistant", modelID: "claude-sonnet-4" }));
         await writeFile(join(ocRoot, "part", "msg_2", "prt_2.json"), JSON.stringify({ type: "text", text: "Fixed it." }));
-        const ocItems = await extraProviderAdapters.indexOpenCode(ocRoot, join(dir, "nonexistent-opencode.db"));
-        const ocMeta = await extraProviderAdapters.hydrateOpenCode(ocItems[0]);
+        const ocItems = await opencode.index({ storageRoot: ocRoot, dbPath: join(dir, "nonexistent-opencode.db") });
+        const ocMeta = await opencode.hydrate(ocItems[0]);
+        assert.equal(ocMeta.deletable, false);
         const ocConv = await convertSessionToImportEvents(ocMeta, { includeTools: true });
         assert.equal(ocConv.events.length, 2);
 
@@ -293,9 +303,9 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
         ocDb.prepare("INSERT INTO message VALUES (?, ?, ?, ?)").run("m2", "ses_sql_1", 1700000000200, JSON.stringify({ role: "assistant", modelID: "gpt-5.4" }));
         ocDb.prepare("INSERT INTO part VALUES (?, ?, ?, ?, ?)").run("p2", "m2", "ses_sql_1", 1700000000201, JSON.stringify({ type: "text", text: "Added JWT middleware." }));
         ocDb.close();
-        const ocSqlItems = await extraProviderAdapters.indexOpenCode(join(dir, "missing-oc"), ocDbPath);
+        const ocSqlItems = await opencode.index({ storageRoot: join(dir, "missing-oc"), dbPath: ocDbPath });
         assert.equal(ocSqlItems.length, 1);
-        const ocSqlMeta = await extraProviderAdapters.hydrateOpenCode(ocSqlItems[0]);
+        const ocSqlMeta = await opencode.hydrate(ocSqlItems[0]);
         assert.equal(ocSqlMeta.deletable, false);
         const ocSqlConv = await convertSessionToImportEvents(ocSqlMeta, { includeTools: true });
         assert.equal(ocSqlConv.events.length, 2);
@@ -307,8 +317,8 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
             { role: "user", content: [{ type: "text", text: "Add health endpoint" }] },
             { role: "assistant", content: [{ type: "text", text: "Added /healthz" }] },
         ]));
-        const clItems = await extraProviderAdapters.indexClineFamily("cline", "saoudrizwan.claude-dev", join(dir, "cline"));
-        const clMeta = await extraProviderAdapters.hydrateClineFamily(clItems[0], "cline", "Cline");
+        const clItems = await cline.index({ tasksRoot: join(dir, "cline") });
+        const clMeta = await cline.hydrate(clItems[0]);
         const clConv = await convertSessionToImportEvents(clMeta, { includeTools: true });
         assert.equal(clConv.events.length, 2);
 
@@ -325,8 +335,8 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
         curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:comp-1:b1", JSON.stringify({ bubbleId: "b1", type: 1, text: "Split routes" }));
         curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:comp-1:b2", JSON.stringify({ bubbleId: "b2", type: 2, text: "Done splitting routes." }));
         curDb.close();
-        const curItems = await extraProviderAdapters.indexCursor(cursorUser);
-        const curMeta = await extraProviderAdapters.hydrateCursor(curItems[0]);
+        const curItems = await cursor.index({ cursorUserDir: cursorUser });
+        const curMeta = await cursor.hydrate(curItems[0]);
         assert.equal(curMeta.deletable, false);
         const curConv = await convertSessionToImportEvents(curMeta, { includeTools: true });
         assert.equal(curConv.events.length, 2);
@@ -341,8 +351,8 @@ test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity
             ],
         }), 1700000000000, 1700000001000);
         kiroDb.close();
-        const kiroItems = await extraProviderAdapters.indexKiro(kiroDbPath);
-        const kiroMeta = await extraProviderAdapters.hydrateKiro(kiroItems[0]);
+        const kiroItems = await kiro.index({ dbPath: kiroDbPath });
+        const kiroMeta = await kiro.hydrate(kiroItems[0]);
         assert.equal(kiroMeta.deletable, false);
         const kiroConv = await convertSessionToImportEvents(kiroMeta, { includeTools: true });
         assert.equal(kiroConv.events.length, 2);
@@ -396,10 +406,17 @@ test("OpenCode deduplicates SQLite + legacy JSON and Antigravity deletion remove
         ocDb.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL)").run("oc-dup", "/repo", "SQLite copy", 1700000000000, 1700000002000);
         ocDb.close();
 
-        const ocItems = await extraProviderAdapters.indexOpenCode(ocStorage, ocDbPath);
+        const ocItems = await opencode.index({ storageRoot: ocStorage, dbPath: ocDbPath });
         assert.equal(ocItems.length, 2);
         assert.equal(ocItems.filter((i) => i.id === "oc-dup").length, 1);
         assert.equal(ocItems.find((i) => i.id === "oc-dup")?.isSqlite, true);
+
+        // OpenCode rejects path-traversal sessionId / msgId in legacy JSON
+        await writeFile(join(ocStorage, "session", "proj1", "oc-escape.json"), JSON.stringify({ id: "../../outside", title: "Escape" }));
+        const ocEscItems = await opencode.index({ storageRoot: ocStorage, dbPath: join(dir, "missing.db") });
+        const ocEscItem = ocEscItems.find((i) => i.id === "oc-escape");
+        const ocEscMeta = await opencode.hydrate(ocEscItem);
+        assert.equal(ocEscMeta.sessionId, "oc-escape", "unsafe id in JSON must fall back to safe filename id");
 
         // Antigravity deletion cleans up both transcript_full.jsonl and transcript.jsonl
         const agRoot = join(dir, "antigravity-brain");
@@ -417,8 +434,8 @@ test("OpenCode deduplicates SQLite + legacy JSON and Antigravity deletion remove
         assert.equal(existsSync(fullPath), false);
         assert.equal(existsSync(compactPath), false);
 
-        // Extra roots keep SQLite DBs revealable without adding them to deleteRoots
-        const roots = getExtraSessionRoots();
+        // Session roots keep SQLite/shared DBs revealable without adding them to deleteRoots
+        const roots = getAllSessionRoots();
         assert.ok(roots.revealRoots.some((r) => r.toLowerCase().includes("cursor")));
         assert.equal(roots.deleteRoots.some((r) => r.toLowerCase().includes("cursor")), false);
 
@@ -439,19 +456,22 @@ test("OpenCode deduplicates SQLite + legacy JSON and Antigravity deletion remove
     }
 });
 
-test("convertSessionToImportEvents replays multi-segment Codex rollouts in order without duplicating overlap", async () => {
+test("convertSessionToImportEvents replays multi-segment Codex rollouts preserving repeated prompts and trimming turn-ID boundary overlap", async () => {
     const dir = mkdtempSync(join(tmpdir(), "mtc-codex-multi-"));
     try {
         const seg1 = join(dir, "rollout-1.jsonl");
         const seg2 = join(dir, "rollout-2.jsonl");
         writeFileSync(seg1, [
-            JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
-            JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "First answer" }] } }),
+            JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-1" } }),
+            JSON.stringify({ type: "response_item", payload: { id: "u1", type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
+            JSON.stringify({ type: "response_item", payload: { id: "a1", type: "message", role: "assistant", content: [{ type: "output_text", text: "First answer" }] } }),
         ].join("\n") + "\n");
         writeFileSync(seg2, [
-            JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "First answer" }] } }),
-            JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
-            JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Second answer" }] } }),
+            JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-1" } }),
+            JSON.stringify({ type: "response_item", payload: { id: "a1", type: "message", role: "assistant", content: [{ type: "output_text", text: "First answer" }] } }),
+            JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-2" } }),
+            JSON.stringify({ type: "response_item", payload: { id: "u2", type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] } }),
+            JSON.stringify({ type: "response_item", payload: { id: "a2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Second answer" }] } }),
         ].join("\n") + "\n");
 
         const conv = await convertSessionToImportEvents({
@@ -463,6 +483,18 @@ test("convertSessionToImportEvents replays multi-segment Codex rollouts in order
             conv.events.map((e) => e.data.content),
             ["continue", "First answer", "continue", "Second answer"],
         );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("resolveCanonicalWorkspace ignores UNC gitdir pointers without probing network shares", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mtc-unc-git-"));
+    try {
+        writeFileSync(join(dir, ".git"), "gitdir: //nonexistent-smb-host/share/.git/worktrees/wt1\n");
+        const ws = resolveCanonicalWorkspace(dir);
+        assert.equal(ws.isWorktree, false);
+        assert.equal(ws.workspacePath, dir);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

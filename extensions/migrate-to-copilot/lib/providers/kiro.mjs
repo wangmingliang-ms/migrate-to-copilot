@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { makeSessionKey } from "../state.mjs";
-import { cleanText, openReadOnlySqlite, stringifyOutput } from "./shared.mjs";
+import { cleanText, openReadOnlySqlite, resolveConfinedPath, resolveRealRoots, stringifyOutput } from "./shared.mjs";
 
 export const id = "kiro";
+export const sources = ["kiro"];
 export const label = "Kiro";
 
 function getKiroDbPath() {
@@ -28,12 +29,24 @@ export function getRoots() {
     };
 }
 
-export async function index(dbPath = getKiroDbPath()) {
-    if (!dbPath || !existsSync(dbPath)) return [];
+export function getDeletePlan() {
+    return {
+        kind: "unsupported",
+        reason: "Deleting SQLite-backed Kiro sessions is not supported to protect data.sqlite3.",
+    };
+}
+
+export async function index({ dbPath = getKiroDbPath() } = {}) {
+    if (!dbPath) return [];
+    const realRoots = await resolveRealRoots([dirname(resolve(dbPath))]);
+    const ok = await resolveConfinedPath(dbPath, realRoots, { kind: "file" });
+    if (!ok) return [];
+    const canonicalDbPath = ok.realPath;
+
     const out = [];
     let db;
     try {
-        db = await openReadOnlySqlite(dbPath);
+        db = await openReadOnlySqlite(canonicalDbPath);
         if (!db) return [];
         const rows = db.prepare("SELECT key, conversation_id, value, created_at, updated_at FROM conversations_v2").all();
         for (const row of rows) {
@@ -50,8 +63,7 @@ export async function index(dbPath = getKiroDbPath()) {
                 out.push({
                     kind: id,
                     id: row.conversation_id,
-                    dbPath,
-                    filePath: dbPath,
+                    filePath: canonicalDbPath,
                     title: cleanText(title, row.conversation_id),
                     cwd: row.key || "",
                     model: data.model_info?.model_name || data.model_info?.model_id || "",
@@ -83,8 +95,7 @@ export async function hydrate(item) {
         repository: "",
         branch: "",
         model: item.model,
-        filePath: item.dbPath,
-        dbPath: item.dbPath,
+        filePath: item.filePath,
         fileSize: item.size,
         deletable: false,
         createdAt: item.createdAt,
@@ -93,19 +104,19 @@ export async function hydrate(item) {
     };
 }
 
-export async function convert(session) {
-    const rawEvents = [];
-    const db = await openReadOnlySqlite(session.dbPath || session.filePath);
+export async function streamEvents(session, _options, _counters, emit, signal) {
+    const db = await openReadOnlySqlite(session.filePath);
     if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
     try {
         const row = db.prepare("SELECT value FROM conversations_v2 WHERE conversation_id = ?").get(session.sessionId);
-        if (!row) return { rawEvents, skippedLines: 0 };
+        if (!row) return;
         const data = JSON.parse(row.value);
         const history = Array.isArray(data.history) ? data.history : [];
         for (const turn of history) {
+            if (signal?.aborted) break;
             const promptText = turn?.user?.content?.Prompt?.prompt;
             if (typeof promptText === "string" && promptText.trim()) {
-                rawEvents.push({ type: "user.message", data: { content: promptText } });
+                emit({ type: "user.message", data: { content: promptText } });
             }
             const toolResults = turn?.user?.content?.ToolUseResults?.tool_use_results;
             if (Array.isArray(toolResults)) {
@@ -113,7 +124,7 @@ export async function convert(session) {
                     const toolCallId = tr.tool_use_id;
                     if (!toolCallId) continue;
                     const ok = tr.status !== "Error";
-                    rawEvents.push({
+                    emit({
                         type: "tool.execution_complete",
                         data: ok
                             ? { toolCallId, success: true, result: { content: stringifyOutput(tr.content) } }
@@ -124,7 +135,7 @@ export async function convert(session) {
             const asst = turn?.assistant;
             if (asst?.Response) {
                 const text = stringifyOutput(asst.Response.content);
-                if (text.trim()) rawEvents.push({ type: "assistant.message", data: { messageId: asst.Response.message_id || randomUUID(), content: text } });
+                if (text.trim()) emit({ type: "assistant.message", data: { messageId: asst.Response.message_id || randomUUID(), content: text } });
             } else if (asst?.ToolUse) {
                 const text = stringifyOutput(asst.ToolUse.content);
                 const uses = Array.isArray(asst.ToolUse.tool_uses) ? asst.ToolUse.tool_uses : [];
@@ -133,17 +144,16 @@ export async function convert(session) {
                     name: u.name || "kiro_tool",
                     ...(u.args !== undefined ? { arguments: u.args } : {}),
                 }));
-                rawEvents.push({
+                emit({
                     type: "assistant.message",
                     data: { messageId: asst.ToolUse.message_id || randomUUID(), content: text, ...(toolRequests.length ? { toolRequests } : {}) },
                 });
                 for (const tr of toolRequests) {
-                    rawEvents.push({ type: "tool.execution_start", data: { toolCallId: tr.toolCallId, toolName: tr.name, ...(tr.arguments !== undefined ? { arguments: tr.arguments } : {}) } });
+                    emit({ type: "tool.execution_start", data: { toolCallId: tr.toolCallId, toolName: tr.name, ...(tr.arguments !== undefined ? { arguments: tr.arguments } : {}) } });
                 }
             }
         }
     } finally {
         try { db.close(); } catch {}
     }
-    return { rawEvents, skippedLines: 0 };
 }

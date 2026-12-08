@@ -1,5 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getCopilotHome, makeSessionKey } from "../state.mjs";
 import {
@@ -8,18 +8,28 @@ import {
     HEAD_BYTES,
     parseJsonLines,
     readHeadOnly,
+    resolveConfinedPath,
+    resolveRealRoots,
     streamJsonlStrict,
     stringifyOutput,
     stripWindowsExtendedPrefix,
-    validateRealFileUnderRoot,
 } from "./shared.mjs";
 
 export const id = "copilot";
+export const sources = ["copilot-cli", "copilot-acp", "copilot-vscode", "copilot-sdk", "copilot-app"];
 export const label = "Copilot";
 
 export function getRoots() {
     const root = resolve(getCopilotHome(), "session-state");
     return { deleteRoots: [root], revealRoots: [root] };
+}
+
+export function getDeletePlan(sessionMeta) {
+    return {
+        kind: "dir",
+        target: sessionMeta?.filePath ? dirname(resolve(sessionMeta.filePath)) : "",
+        checkCopilotLock: true,
+    };
 }
 
 export function parseSimpleYaml(text) {
@@ -56,8 +66,9 @@ export function classifyCopilotClient(clientName) {
     return { source: "copilot-sdk", sourceLabel: "Copilot SDK" };
 }
 
-export async function index(warnings = []) {
-    const root = join(getCopilotHome(), "session-state");
+export async function index({ warnings = [], root = join(getCopilotHome(), "session-state") } = {}) {
+    const realRoots = await resolveRealRoots([root]);
+    if (!realRoots.length) return [];
     let entries;
     try {
         entries = await readdir(root, { withFileTypes: true });
@@ -73,20 +84,18 @@ export async function index(warnings = []) {
     for (let i = 0; i < dirs.length; i += BATCH) {
         const chunk = await Promise.all(dirs.slice(i, i + BATCH).map(async (entry) => {
             const dirPath = join(root, entry.name);
-            const filePath = join(dirPath, "events.jsonl");
-            const ok = await validateRealFileUnderRoot(filePath, root);
+            const ok = await resolveConfinedPath(join(dirPath, "events.jsonl"), realRoots, { kind: "file" });
             if (!ok || ok.st.size === 0) return null;
-            let yamlMtimeMs = 0;
-            const yamlOk = await validateRealFileUnderRoot(join(dirPath, "workspace.yaml"), root);
-            if (yamlOk) yamlMtimeMs = yamlOk.st.mtimeMs;
+            const yamlOk = await resolveConfinedPath(join(dirPath, "workspace.yaml"), realRoots, { kind: "file" });
             return {
                 kind: id,
                 id: entry.name,
                 dirPath,
-                filePath: ok.realFile,
+                filePath: ok.realPath,
+                yamlPath: yamlOk ? yamlOk.realPath : "",
                 size: ok.st.size,
                 mtimeMs: ok.st.mtimeMs,
-                yamlMtimeMs,
+                yamlMtimeMs: yamlOk ? yamlOk.st.mtimeMs : 0,
                 birthtimeMs: ok.st.birthtimeMs || ok.st.mtimeMs,
             };
         }));
@@ -97,22 +106,25 @@ export async function index(warnings = []) {
 
 export async function readLightMeta(item, resolveCanonicalWorkspace) {
     let meta = {};
-    try {
-        meta = parseSimpleYaml(await readFile(join(item.dirPath, "workspace.yaml"), "utf8"));
-    } catch {
-        // Optional workspace.yaml.
+    // Only read workspace.yaml when it passed non-symlink root confinement.
+    if (item.yamlPath) {
+        try {
+            meta = parseSimpleYaml(await readFile(item.yamlPath, "utf8"));
+        } catch {
+            // Optional workspace.yaml.
+        }
     }
     const clientName = meta.last_client_name || meta.client_name || "copilot-sdk";
     const { source, sourceLabel } = classifyCopilotClient(clientName);
     const cwd = stripWindowsExtendedPrefix(meta.cwd || meta.git_root || "");
     const repository = meta.repository || "";
-    const ws = resolveCanonicalWorkspace(cwd, repository);
+    const ws = resolveCanonicalWorkspace ? resolveCanonicalWorkspace(cwd, repository) : null;
     const updatedAtMs = item.mtimeMs;
     return { meta, clientName, source, sourceLabel, cwd, repository, ws, updatedAtMs };
 }
 
-export async function hydrate(item, resolveCanonicalWorkspace) {
-    const { meta, clientName, source, sourceLabel, cwd, repository, ws, updatedAtMs } = await readLightMeta(item, resolveCanonicalWorkspace);
+export async function hydrate(item) {
+    const { meta, clientName, source, sourceLabel, cwd, repository, updatedAtMs } = await readLightMeta(item, null);
     let title = meta.name || meta.summary || "";
     let model = "";
     let fallbackModel = "";
@@ -166,11 +178,6 @@ export async function hydrate(item, resolveCanonicalWorkspace) {
         createdAt: meta.created_at || new Date(item.birthtimeMs || updatedAtMs).toISOString(),
         updatedAt: new Date(updatedAtMs).toISOString(),
         updatedAtMs,
-        workspaceKey: ws.workspaceKey,
-        workspacePath: ws.workspacePath,
-        workspaceLabel: ws.workspaceLabel,
-        workspaceCategory: ws.category,
-        isWorktree: ws.isWorktree,
     };
 }
 
@@ -189,8 +196,8 @@ function extractImagesFromCopilotAttachments(rawAttachments, includeImages, coun
     return attachments;
 }
 
-export async function streamRecords(filePath, options, counters, emit, signal) {
-    await streamJsonlStrict(filePath, (rec) => {
+export async function streamEvents(session, options, counters, emit, signal) {
+    await streamJsonlStrict(session.filePath, (rec) => {
         if (rec.type === "user.message" && rec.data) {
             const content = typeof rec.data.content === "string" ? rec.data.content : "";
             const attachments = extractImagesFromCopilotAttachments(rec.data.attachments, options.includeImages, counters);

@@ -236,16 +236,6 @@ export function renderUiHtml(apiToken = "") {
     display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0;
     overflow: hidden; white-space: nowrap;
   }
-  .id-chip {
-    display: inline-flex; align-items: center; gap: 3px; font-family: var(--mono); font-size: 11px;
-    padding: 1px 5px; border-radius: 4px; background: var(--bg-subtle); border: 1px solid var(--border-muted);
-    color: var(--fg-muted);
-  }
-  .id-chip button {
-    border: none; background: transparent; color: var(--fg-muted); cursor: pointer; padding: 0 2px;
-    display: inline-flex; align-items: center;
-  }
-  .id-chip button:hover { color: var(--accent); }
   .meta-item { display: inline-flex; align-items: center; gap: 3px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; min-width: 0; }
   .meta-item-fixed { flex-shrink: 0; }
 
@@ -502,14 +492,14 @@ export function renderUiHtml(apiToken = "") {
 const SOURCE_META = {
   codex: { label: "Codex", cls: "src-codex", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997z"/></svg>' },
   claude: { label: "Claude Code", cls: "src-claude", svg: '<svg width="15" height="15" viewBox="0 0 12 12" fill="currentColor"><path d="M2.3545 7.9775L4.7145 6.654L4.7545 6.539L4.7145 6.475H4.6L4.205 6.451L2.856 6.4145L1.6865 6.366L0.5535 6.305L0.268 6.2445L0 5.892L0.0275 5.716L0.2675 5.5555L0.6105 5.5855L1.3705 5.637L2.5095 5.716L3.3355 5.7645L4.56 5.892H4.7545L4.782 5.8135L4.715 5.7645L4.6635 5.716L3.4845 4.918L2.2085 4.074L1.5405 3.588L1.1785 3.3425L0.9965 3.1115L0.9175 2.6075L1.2455 2.2465L1.686 2.2765L1.7985 2.307L2.245 2.65L3.199 3.388L4.4445 4.3045L4.627 4.4565L4.6995 4.405L4.709 4.3685L4.627 4.2315L3.9495 3.0085L3.2265 1.7635L2.9045 1.2475L2.8195 0.938C2.78711 0.819128 2.76965 0.696687 2.7675 0.5735L3.1415 0.067L3.348 0L3.846 0.067L4.056 0.249L4.366 0.956L4.867 2.0705L5.6445 3.5855L5.8725 4.0345L5.994 4.4505L6.0395 4.578H6.1185V4.505L6.1825 3.652L6.301 2.6045L6.416 1.257L6.456 0.877L6.644 0.422L7.0175 0.176L7.3095 0.316L7.5495 0.6585L7.516 0.8805L7.373 1.806L7.0935 3.2575L6.9115 4.2285H7.0175L7.139 4.1075L7.6315 3.4545L8.4575 2.4225L8.8225 2.0125L9.2475 1.5605L9.521 1.345H10.0375L10.4175 1.9095L10.2475 2.4925L9.7155 3.166L9.275 3.737L8.643 4.587L8.248 5.267L8.2845 5.322L8.3785 5.312L9.8065 5.009L10.578 4.869L11.4985 4.7115L11.915 4.9055L11.9605 5.103L11.7965 5.5065L10.812 5.7495L9.6575 5.9805L7.938 6.387L7.917 6.402L7.9415 6.4325L8.716 6.5055L9.047 6.5235H9.858L11.368 6.636L11.763 6.897L12 7.216L11.9605 7.4585L11.353 7.7685L10.533 7.574L8.6185 7.119L7.9625 6.9545H7.8715V7.0095L8.418 7.5435L9.421 8.4485L10.6755 9.6135L10.739 9.9025L10.578 10.13L10.408 10.1055L9.3055 9.277L8.88 8.9035L7.917 8.0935H7.853V8.1785L8.075 8.503L9.2475 10.2635L9.3085 10.8035L9.2235 10.98L8.9195 11.0865L8.5855 11.0255L7.8985 10.063L7.191 8.9795L6.6195 8.008L6.5495 8.048L6.2125 11.675L6.0545 11.86L5.69 12L5.3865 11.7695L5.2255 11.396L5.3865 10.658L5.581 9.696L5.7385 8.931L5.8815 7.981L5.9665 7.665L5.9605 7.644L5.8905 7.653L5.1735 8.6365L4.0835 10.109L3.2205 11.0315L3.0135 11.1135L2.655 10.9285L2.6885 10.5975L2.889 10.303L4.083 8.785L4.803 7.844L5.268 7.301L5.265 7.222H5.2375L2.066 9.28L1.501 9.353L1.2575 9.125L1.288 8.752L1.4035 8.6305L2.3575 7.9745L2.3545 7.9775Z"/></svg>' },
-  cursor: { label: "Cursor", cls: "src-cursor", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.7 8 12 11.7 5.3 8 12 4.3zM5 9.7l6 3.3v6.6L5 16.3V9.7zm14 6.6l-6 3.3V13l6-3.3v6.6z"/></svg>' },
-  gemini: { label: "Gemini CLI", cls: "src-gemini", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10z"/></svg>' },
-  antigravity: { label: "Antigravity", cls: "src-antigravity", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L3 20h4.2l4.8-10.2L16.8 20H21L12 2zm0 11.5L9.4 19h5.2L12 13.5z"/></svg>' },
-  kiro: { label: "Kiro", cls: "src-kiro", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C7.6 2 4 5.6 4 10v9.5c0 .9 1 1.4 1.7.9L8.5 18l2.8 2.4c.4.3 1 .3 1.4 0L15.5 18l2.8 2.4c.7.5 1.7 0 1.7-.9V10c0-4.4-3.6-8-8-8zm-2.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>' },
-  codebuddy: { label: "CodeBuddy", cls: "src-codebuddy", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a9 9 0 0 0-9 9v3a4 4 0 0 0 4 4h1v-7H6v-.2A6 6 0 0 1 18 10.8V11h-2v7h1a4 4 0 0 0 4-4v-3a9 9 0 0 0-9-9zm-2 10h4v2h-4v-2z"/></svg>' },
-  opencode: { label: "OpenCode", cls: "src-opencode", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16v16H4V4zm3 3v10h10V7H7zm3 3h4v4h-4v-4z"/></svg>' },
-  cline: { label: "Cline", cls: "src-cline", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 1 0 7.7 13.6l-2.6-1.5A6 6 0 1 1 17.1 9l2.6-1.5A9 9 0 0 0 12 3z"/></svg>' },
-  "roo-code": { label: "Roo Code", cls: "src-roo-code", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zm0 3.2L7 9v6l5 2.8 5-2.8V9l-5-2.8z"/></svg>' },
+  cursor: { label: "Cursor", cls: "src-cursor", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.7 8 12 11.7 5.3 8 12 4.3zM5 9.7l6 3.3v6.6L5 16.3V9.7zm14 6.6l-6 3.3V13l6-3.3v6.6z"/></svg>' },
+  gemini: { label: "Gemini CLI", cls: "src-gemini", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 5.2 4.8 9.4 10 10-5.2.6-9.4 4.8-10 10-.6-5.2-4.8-9.4-10-10 5.2-.6 9.4-4.8 10-10z"/></svg>' },
+  antigravity: { label: "Antigravity", cls: "src-antigravity", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L3 20h4.2l4.8-10.2L16.8 20H21L12 2zm0 11.5L9.4 19h5.2L12 13.5z"/></svg>' },
+  kiro: { label: "Kiro", cls: "src-kiro", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C7.6 2 4 5.6 4 10v9.5c0 .9 1 1.4 1.7.9L8.5 18l2.8 2.4c.4.3 1 .3 1.4 0L15.5 18l2.8 2.4c.7.5 1.7 0 1.7-.9V10c0-4.4-3.6-8-8-8zm-2.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>' },
+  codebuddy: { label: "CodeBuddy", cls: "src-codebuddy", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a9 9 0 0 0-9 9v3a4 4 0 0 0 4 4h1v-7H6v-.2A6 6 0 0 1 18 10.8V11h-2v7h1a4 4 0 0 0 4-4v-3a9 9 0 0 0-9-9zm-2 10h4v2h-4v-2z"/></svg>' },
+  opencode: { label: "OpenCode", cls: "src-opencode", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16v16H4V4zm3 3v10h10V7H7zm3 3h4v4h-4v-4z"/></svg>' },
+  cline: { label: "Cline", cls: "src-cline", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 1 0 7.7 13.6l-2.6-1.5A6 6 0 1 1 17.1 9l2.6-1.5A9 9 0 0 0 12 3z"/></svg>' },
+  "roo-code": { label: "Roo Code", cls: "src-roo-code", extra: true, svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zm0 3.2L7 9v6l5 2.8 5-2.8V9l-5-2.8z"/></svg>' },
   "copilot-cli": { label: "Copilot CLI", cls: "src-copilot-cli", svg: '<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path d="M0 2.75C0 1.784.784 1 1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25Zm1.75-.25a.25.25 0 0 0-.25.25v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25ZM7.25 8a.749.749 0 0 1-.22.53l-2.25 2.25a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734L5.44 8 3.72 6.28a.749.749 0 0 1 .326-1.275.749.749 0 0 1 .734.215l2.25 2.25c.141.14.22.331.22.53Zm1.5 1.5h3a.75.75 0 0 1 0 1.5h-3a.75.75 0 0 1 0-1.5Z"/></svg>' },
   "copilot-acp": { label: "Copilot ACP", cls: "src-copilot-acp", svg: '<svg width="18" height="12" viewBox="0 0 160 61" fill="currentColor"><path d="M130.75 0c5.428 0 10.297 2.81 13.011 7.512l14.214 24.618-.013-.006c2.599 4.504 2.707 9.933.28 14.514-2.618 4.944-7.862 8.014-13.679 8.014h-31.811c-.452 0-.873-.242-1.103-.636a1.268 1.268 0 0 1 0-1.275l3.919-6.78c.223-.394.65-.636 1.102-.636h28.288a5.622 5.622 0 0 0 4.925-2.848 5.615 5.615 0 0 0 0-5.69L135.669 12.17a5.621 5.621 0 0 0-4.925-2.848 5.621 5.621 0 0 0-4.925 2.848l-14.214 24.618a6.269 6.269 0 0 0-.319.644c-.019.05-.044.096-.069.14l-9.493 16.445-.823 1.312-2.529 4.39a1.27 1.27 0 0 1-1.103.636h-7.83c-.452 0-.873-.241-1.102-.636-.23-.395-.23-.88 0-1.275l2.188-3.79H66.803c-3.32 0-6.454-1.122-8.818-3.168a17.141 17.141 0 0 1-3.394-3.96 1.261 1.261 0 0 1-.091-.136L34.2 12.189a5.622 5.622 0 0 0-4.925-2.85 5.621 5.621 0 0 0-4.924 2.85L10.137 36.806a5.615 5.615 0 0 0 0 5.69 5.63 5.63 0 0 0 4.925 2.84h29.862a1.276 1.276 0 0 1 1.102 1.912l-3.912 6.778a1.27 1.27 0 0 1-1.102.638H14.495c-3.32 0-6.454-1.128-8.817-3.173-5.906-5.103-7.36-12.883-3.62-19.362L16.267 7.505C18.872 3 23.517.198 28.697.007 28.88 0 29.052 0 29.23 0c5.378 0 10.45 3.007 13.246 7.85l12.986 22.373L68.58 7.506C71.186 3 75.83.198 81.01.006 81.196 0 81.369 0 81.547 0c4.453 0 8.71 2.04 11.672 5.588.337.408.388.981.127 1.446l-3.765 6.6a1.268 1.268 0 0 1-2.205.007l-.847-1.465a5.623 5.623 0 0 0-4.926-2.849 5.622 5.622 0 0 0-4.924 2.849L62.464 36.794a5.614 5.614 0 0 0 0 5.69 5.628 5.628 0 0 0 4.925 2.841H95.91L117.76 7.486C120.474 2.804 125.335 0 130.75 0Z"/></svg>' },
   "copilot-vscode": { label: "VS Code Copilot", cls: "src-copilot-vscode", svg: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M23.15 2.587L18.21.21a1.494 1.494 0 0 0-1.705.29l-9.46 8.63-4.12-3.128a.999.999 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .326 8.74L3.899 12 .326 15.26a1 1 0 0 0 .001 1.479L1.65 17.94a.999.999 0 0 0 1.276.057l4.12-3.128 9.46 8.63a1.492 1.492 0 0 0 1.704.29l4.942-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352zm-5.146 14.861L10.826 12l7.178-5.448v10.896z"/></svg>' },
@@ -700,22 +690,34 @@ function mergeImportedState(incoming) {
 }
 
 let countsPollTimer = null;
+let countsPollSeq = 0;
 
 function scheduleCountsPoll() {
   if (state.countsReady || countsPollTimer || state.countsPollFailures >= 5) return;
   const delay = Math.min(600 * Math.pow(2, state.countsPollFailures), 8000);
   countsPollTimer = setTimeout(async () => {
     countsPollTimer = null;
+    const pollSeq = ++countsPollSeq;
+    const requestedSnapshotId = state.snapshotId;
     try {
-      const qs = state.snapshotId ? ("?snapshotId=" + encodeURIComponent(String(state.snapshotId))) : "";
+      const qs = requestedSnapshotId ? ("?snapshotId=" + encodeURIComponent(String(requestedSnapshotId))) : "";
       const res = await apiFetch("/api/counts" + qs);
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      // Discard stale poll responses if a newer poll or catalog reload occurred while awaiting.
+      if (pollSeq !== countsPollSeq || (requestedSnapshotId && state.snapshotId && state.snapshotId !== requestedSnapshotId)) return;
       state.countsPollFailures = 0;
       if (data.superseded) {
         if (!state.bulkBusy && !state.loading && !state.loadingMore && state.sessions.length <= PAGE_SIZE) {
           loadSessions({ force: false, append: false });
+          return;
         }
+        // Keep counts up to date without mutating state.snapshotId; continue polling until ready.
+        if (data.counts) state.sourceCounts = data.counts;
+        if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
+        state.countsReady = Boolean(data.countsReady);
+        renderPills();
+        if (!state.countsReady) scheduleCountsPoll();
         return;
       }
       if (data.counts) state.sourceCounts = data.counts;
@@ -726,6 +728,7 @@ function scheduleCountsPoll() {
       renderPills();
       if (!state.countsReady && !state.countsError) scheduleCountsPoll();
     } catch (err) {
+      if (pollSeq !== countsPollSeq) return;
       state.countsPollFailures += 1;
       if (state.countsPollFailures >= 5) {
         state.countsError = err?.message || "Background count scan failed";
@@ -766,9 +769,9 @@ function renderWorkspaceOptions() {
 
 function renderPills() {
   const c = state.sourceCounts || {};
-  const coreSources = ["codex", "claude", "copilot-cli", "copilot-acp", "copilot-vscode", "copilot-sdk"];
-  const extraSources = ["cursor", "gemini", "antigravity", "kiro", "codebuddy", "opencode", "cline", "roo-code"]
-    .filter((k) => (c[k] || 0) > 0 || state.sourceFilter === k);
+  const allKeys = Object.keys(SOURCE_META);
+  const coreSources = allKeys.filter((k) => !SOURCE_META[k].extra && k !== "copilot-app");
+  const extraSources = allKeys.filter((k) => SOURCE_META[k].extra && ((c[k] || 0) > 0 || state.sourceFilter === k));
   const visibleSources = state.hideCopilotApp
     ? [...coreSources, ...extraSources]
     : [...coreSources, ...extraSources, "copilot-app"];
@@ -834,7 +837,6 @@ function renderRow(s) {
   const isDeleting = state.deletingKeys.has(s.key);
   const selected = state.selectedKey === s.key ? "selected" : "";
   const checked = state.checkedKeys.has(s.key);
-  const shortId = s.sessionId.length > 14 ? s.sessionId.slice(0, 12) + "…" : s.sessionId;
 
   const safeNativeId = isNative && isSafeSessionId(s.sessionId) ? s.sessionId : "";
   const safeImportedId = imp && isSafeSessionId(imp.targetSessionId) ? imp.targetSessionId : "";
@@ -1125,10 +1127,27 @@ async function openInCopilotApp(deepLink) {
   }
 }
 
-let lastFocusedBeforeModal = null;
+const openModalStack = []; // Array<{ modalId, openerElement, openerKey }>
 
-function openModalDialog(modalId, initialFocusId) {
-  lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+function resolveModalFocusTarget(entry) {
+  if (entry?.openerElement && entry.openerElement.isConnected) return entry.openerElement;
+  if (entry?.openerKey) {
+    const row = $("listPane").querySelector('.row[data-key="' + CSS.escape(entry.openerKey) + '"]');
+    const btn = row?.querySelector("button:not([disabled])");
+    if (btn) return btn;
+  }
+  return $("searchInput");
+}
+
+function openModalDialog(modalId, initialFocusId, { openerElement = null, openerKey = "" } = {}) {
+  const existingIdx = openModalStack.findIndex((m) => m.modalId === modalId);
+  const capturedEl = openerElement || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  if (existingIdx >= 0) {
+    const [existing] = openModalStack.splice(existingIdx, 1);
+    openModalStack.push(existing);
+  } else {
+    openModalStack.push({ modalId, openerElement: capturedEl, openerKey });
+  }
   const appEl = document.querySelector(".app");
   if (appEl) appEl.inert = true;
   const modal = $(modalId);
@@ -1141,16 +1160,19 @@ function closeModalDialog(modalId) {
   const modal = $(modalId);
   modal.classList.remove("open");
   modal.setAttribute("aria-hidden", "true");
-  const anyOpen = document.querySelector(".modal-backdrop.open");
-  if (!anyOpen) {
+  const idx = openModalStack.findIndex((m) => m.modalId === modalId);
+  const removed = idx >= 0 ? openModalStack.splice(idx, 1)[0] : null;
+  if (openModalStack.length > 0) {
+    const top = openModalStack[openModalStack.length - 1];
+    $(top.modalId)?.querySelector("button:not([disabled])")?.focus();
+  } else {
     const appEl = document.querySelector(".app");
     if (appEl) appEl.inert = false;
-    lastFocusedBeforeModal?.focus?.();
-    lastFocusedBeforeModal = null;
+    resolveModalFocusTarget(removed)?.focus?.();
   }
 }
 
-function showImportModal(sourceSession, data) {
+function showImportModal(sourceSession, data, focusMeta = {}) {
   lastImportResult = data;
   const warnText = Array.isArray(data.warnings) && data.warnings.length
     ? " Note: " + data.warnings.join(" ")
@@ -1158,13 +1180,15 @@ function showImportModal(sourceSession, data) {
   $("importModalDesc").textContent =
     "Imported " + data.summary.totalEvents + " events (" + data.summary.userMessages + " user, " + data.summary.assistantMessages + " assistant, " + data.summary.toolCalls + " tool calls) from " + sourceSession.sourceLabel + "." + warnText;
   $("importModalMeta").textContent = "Session ID: " + data.newSessionId + "\\nDeep Link: " + data.deepLink;
-  openModalDialog("importModal", "importModalOpenBtn");
+  openModalDialog("importModal", "importModalOpenBtn", focusMeta);
 }
 
 async function runImport(key, overrideOpts = null) {
   const s = state.sessions.find((x) => x.key === key);
   if (!s || state.importingKeys.has(key)) return;
 
+  // Capture logical opener before patchRowDom replaces the clicked row button.
+  const openerElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   state.importingKeys.add(key);
   patchRowDom(key);
   if (state.selectedKey === key) $("detailImportBtn").disabled = true;
@@ -1185,7 +1209,7 @@ async function runImport(key, overrideOpts = null) {
     if (!res.ok) throw new Error(data.error || "Import failed");
     if (data.record) state.imported[key] = data.record;
     if (state.hideImported && data.record) state.checkedKeys.delete(key);
-    showImportModal(s, data);
+    showImportModal(s, data, { openerElement, openerKey: key });
   } catch (err) {
     toast("Import failed: " + err.message, "err");
   } finally {
@@ -1398,9 +1422,6 @@ $("listPane").addEventListener("click", (e) => {
   const openBtn = e.target.closest("[data-open-deeplink]");
   if (openBtn) { e.stopPropagation(); openInCopilotApp(openBtn.dataset.openDeeplink); return; }
 
-  const copyBtn = e.target.closest("[data-copy-id]");
-  if (copyBtn) { e.stopPropagation(); copyText(copyBtn.dataset.copyId, "Copied Session ID"); return; }
-
   const impBtn = e.target.closest("[data-import]");
   if (impBtn) { e.stopPropagation(); runImport(impBtn.dataset.import); return; }
 
@@ -1503,6 +1524,7 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
     if (el) el.classList.add("deleting");
   }
   let deleted = 0;
+  let hadPartialFailure = false;
   const failed = [];
   const total = targets.length;
   state.bulkProgressText = "Deleting 0 / " + total + "…";
@@ -1531,7 +1553,9 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
         state.selectedKey = null;
       }
     } catch (err) {
-      failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Delete failed"));
+      const msg = err?.message || "Delete failed";
+      if (/partially deleted/i.test(msg)) hadPartialFailure = true;
+      failed.push(s.title.slice(0, 30) + ": " + msg);
     } finally {
       state.deletingKeys.delete(s.key);
       if (removed) removeRowDom(s.key);
@@ -1540,8 +1564,13 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
   }
   state.bulkBusy = false;
   state.bulkProgressText = "";
-  if (!visibleSessions().length) renderList();
-  else renderBulkBar();
+  if (hadPartialFailure) {
+    loadSessions({ force: true, append: false });
+  } else if (!visibleSessions().length) {
+    renderList();
+  } else {
+    renderBulkBar();
+  }
   if (deleted > 0) toast("Deleted " + deleted + " session" + (deleted > 1 ? "s" : "") + " from disk.", "ok");
   if (failed.length) toast("Failed to delete " + failed.length + " session(s): " + failed.join("; "), "err");
 });
@@ -1687,7 +1716,8 @@ $("listPane").addEventListener("contextmenu", (e) => {
 });
 window.addEventListener("click", () => { ctxMenu.classList.remove("open"); filterPopover.classList.remove("open"); });
 window.addEventListener("keydown", (e) => {
-  const openModal = document.querySelector(".modal-backdrop.open");
+  const topModalEntry = openModalStack.length ? openModalStack[openModalStack.length - 1] : null;
+  const openModal = topModalEntry ? $(topModalEntry.modalId) : null;
   if (e.key === "Tab" && openModal) {
     const focusables = Array.from(openModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
     if (focusables.length) {
@@ -1701,8 +1731,10 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     ctxMenu.classList.remove("open");
     filterPopover.classList.remove("open");
-    if ($("deleteModal").classList.contains("open")) { pendingDeleteSessions = []; closeModalDialog("deleteModal"); }
-    if ($("importModal").classList.contains("open")) closeModalDialog("importModal");
+    if (topModalEntry) {
+      if (topModalEntry.modalId === "deleteModal") pendingDeleteSessions = [];
+      closeModalDialog(topModalEntry.modalId);
+    }
   }
 });
 

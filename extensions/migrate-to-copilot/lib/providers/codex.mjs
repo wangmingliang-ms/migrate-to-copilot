@@ -7,40 +7,52 @@ import {
     cleanText,
     collectFilesRecursive,
     extractTextFromBlocks,
+    HEAD_BYTES,
     parseJsonLines,
-    readHeadAndTail,
+    readHeadOnly,
+    resolveConfinedPath,
+    resolveRealRoots,
     safeJsonParse,
     streamJsonlStrict,
     stringifyOutput,
     stripWindowsExtendedPrefix,
-    validateRealFileUnderRoot,
 } from "./shared.mjs";
 
 export const id = "codex";
+export const sources = ["codex"];
 export const label = "Codex";
 
 const CODEX_WRAPPER_RE = /^\s*(#\s*AGENTS\.md instructions|<environment_context>|<INSTRUCTIONS>|<permissions instructions>)/i;
+const MAX_OVERLAP_WINDOW = 64;
 
 export function getRoots() {
     const root = resolve(homedir(), ".codex", "sessions");
     return { deleteRoots: [root], revealRoots: [root] };
 }
 
-export async function index(warnings = []) {
-    const root = join(homedir(), ".codex", "sessions");
+export function getDeletePlan(sessionMeta) {
+    const paths = Array.isArray(sessionMeta?.rolloutPaths) && sessionMeta.rolloutPaths.length > 0
+        ? sessionMeta.rolloutPaths
+        : (sessionMeta?.filePath ? [sessionMeta.filePath] : []);
+    return { kind: "files", paths };
+}
+
+export async function index({ warnings = [], root = join(homedir(), ".codex", "sessions") } = {}) {
+    const realRoots = await resolveRealRoots([root]);
+    if (!realRoots.length) return [];
     const files = await collectFilesRecursive(root, (name) => name.endsWith(".jsonl"), [], warnings);
     const out = [];
     for (const filePath of files) {
-        const ok = await validateRealFileUnderRoot(filePath, root);
+        const ok = await resolveConfinedPath(filePath, realRoots, { kind: "file" });
         if (ok && ok.st.size > 0) {
-            out.push({ kind: id, filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
+            out.push({ kind: id, filePath: ok.realPath, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
         }
     }
     return out;
 }
 
 export async function hydrate(item) {
-    const { headText } = await readHeadAndTail(item.filePath, item.size);
+    const headText = await readHeadOnly(item.filePath, item.size, HEAD_BYTES);
     const records = parseJsonLines(headText, false);
     let sessionId = "";
     let cwd = "";
@@ -78,6 +90,8 @@ export async function hydrate(item) {
         sessionId = match ? match[1] : basename(item.filePath, ".jsonl");
     }
 
+    const createdAtIso = createdAt || new Date(item.mtimeMs).toISOString();
+    const createdAtMs = Date.parse(createdAtIso) || item.mtimeMs;
     return {
         key: makeSessionKey(id, sessionId),
         source: id,
@@ -91,7 +105,8 @@ export async function hydrate(item) {
         model,
         filePath: item.filePath,
         fileSize: item.size,
-        createdAt: createdAt || new Date(item.mtimeMs).toISOString(),
+        createdAt: createdAtIso,
+        createdAtMs,
         updatedAt: new Date(item.mtimeMs).toISOString(),
         updatedAtMs: item.mtimeMs,
     };
@@ -113,7 +128,7 @@ function extractImagesFromCodexBlocks(content, includeImages, counters) {
     return attachments;
 }
 
-export async function streamRecords(filePath, options, counters, emit, signal) {
+async function streamSingleCodexFile(filePath, options, counters, emit, signal) {
     let currentModel = "";
     let currentTurnId = "";
 
@@ -138,6 +153,7 @@ export async function streamRecords(filePath, options, counters, emit, signal) {
                 if (text || attachments.length > 0) {
                     emit({
                         type: "user.message",
+                        _stableId: payload.id || (currentTurnId ? `u:${currentTurnId}` : ""),
                         data: {
                             content: text || "[image attachment]",
                             ...(attachments.length > 0 ? { attachments } : {}),
@@ -149,6 +165,7 @@ export async function streamRecords(filePath, options, counters, emit, signal) {
                 if (text) {
                     emit({
                         type: "assistant.message",
+                        _stableId: payload.id || (currentTurnId ? `a:${currentTurnId}` : ""),
                         data: {
                             messageId: payload.id || randomUUID(),
                             content: text,
@@ -166,6 +183,7 @@ export async function streamRecords(filePath, options, counters, emit, signal) {
                 : safeJsonParse(payload.input);
             emit({
                 type: "assistant.message",
+                _stableId: `tr:${toolCallId}`,
                 data: {
                     messageId: payload.id || randomUUID(),
                     content: "",
@@ -176,6 +194,7 @@ export async function streamRecords(filePath, options, counters, emit, signal) {
             });
             emit({
                 type: "tool.execution_start",
+                _stableId: `ts:${toolCallId}`,
                 data: {
                     toolCallId,
                     toolName,
@@ -189,6 +208,7 @@ export async function streamRecords(filePath, options, counters, emit, signal) {
             const text = stringifyOutput(payload.output);
             emit({
                 type: "tool.execution_complete",
+                _stableId: `tc:${toolCallId}`,
                 data: {
                     toolCallId,
                     success: true,
@@ -198,4 +218,106 @@ export async function streamRecords(filePath, options, counters, emit, signal) {
             });
         }
     }, counters, signal);
+}
+
+function stableOverlapKey(ev) {
+    if (ev.type === "tool.execution_start" || ev.type === "tool.execution_complete") {
+        return ev.data?.toolCallId ? `${ev.type}:${ev.data.toolCallId}` : "";
+    }
+    if (ev._stableId) {
+        if (ev.type === "assistant.message") {
+            const trIds = Array.isArray(ev.data?.toolRequests) ? ev.data.toolRequests.map((t) => t.toolCallId).join(",") : "";
+            return `a:${ev._stableId}:${trIds}:${ev.data?.content || ""}`;
+        }
+        if (ev.type === "user.message") {
+            const attSig = Array.isArray(ev.data?.attachments) ? ev.data.attachments.map((a) => `${a.mimeType}:${a.data?.length || 0}`).join(",") : "";
+            return `u:${ev._stableId}:${attSig}:${ev.data?.content || ""}`;
+        }
+    }
+    // Without stable record/turn identity, only match non-trivial assistant outputs with turnId; never collapse ambiguous bare user prompts.
+    if (ev.type === "assistant.message" && ev.data?.turnId) {
+        const trIds = Array.isArray(ev.data?.toolRequests) ? ev.data.toolRequests.map((t) => t.toolCallId).join(",") : "";
+        return `a:${ev.data.turnId}:${trIds}:${ev.data?.content || ""}`;
+    }
+    return "";
+}
+
+function findBoundaryOverlap(prevWindow, nextPrefix) {
+    const maxOverlap = Math.min(prevWindow.length, nextPrefix.length);
+    for (let k = maxOverlap; k >= 1; k -= 1) {
+        let match = true;
+        for (let i = 0; i < k; i += 1) {
+            const a = prevWindow[prevWindow.length - k + i];
+            const b = nextPrefix[i];
+            if (!a || !b || a !== b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return k;
+    }
+    return 0;
+}
+
+function stripInternalFields(ev) {
+    if (!("_stableId" in ev)) return ev;
+    const { _stableId, ...rest } = ev;
+    return rest;
+}
+
+export async function streamEvents(session, options, counters, emit, signal) {
+    const paths = Array.isArray(session.rolloutPaths) && session.rolloutPaths.length > 0
+        ? session.rolloutPaths
+        : [session.filePath];
+    if (paths.length === 1) {
+        return streamSingleCodexFile(paths[0], options, counters, (ev) => emit(stripInternalFields(ev)), signal);
+    }
+
+    // Bounded sliding tail window for boundary overlap detection so multi-segment preview stays O(MAX_OVERLAP_WINDOW) memory.
+    const tailWindow = [];
+    const pushTail = (key) => {
+        tailWindow.push(key);
+        if (tailWindow.length > MAX_OVERLAP_WINDOW) tailWindow.shift();
+    };
+
+    for (let segIdx = 0; segIdx < paths.length; segIdx += 1) {
+        if (signal?.aborted) break;
+        const segPath = paths[segIdx];
+        if (segIdx === 0) {
+            await streamSingleCodexFile(segPath, options, counters, (ev) => {
+                pushTail(stableOverlapKey(ev));
+                emit(stripInternalFields(ev));
+            }, signal);
+            continue;
+        }
+
+        // Buffer only the first MAX_OVERLAP_WINDOW events of the next segment to resolve boundary overlap, then stream the rest.
+        const headBuf = [];
+        const headKeys = [];
+        let flushed = false;
+        const flushHead = () => {
+            if (flushed) return;
+            flushed = true;
+            const overlap = findBoundaryOverlap(tailWindow, headKeys);
+            for (let i = overlap; i < headBuf.length; i += 1) {
+                pushTail(headKeys[i]);
+                emit(stripInternalFields(headBuf[i]));
+            }
+            headBuf.length = 0;
+            headKeys.length = 0;
+        };
+
+        await streamSingleCodexFile(segPath, options, counters, (ev) => {
+            const key = stableOverlapKey(ev);
+            if (!flushed) {
+                headBuf.push(ev);
+                headKeys.push(key);
+                if (headBuf.length >= MAX_OVERLAP_WINDOW) flushHead();
+            } else {
+                pushTail(key);
+                emit(stripInternalFields(ev));
+            }
+        }, signal);
+        flushHead();
+    }
 }

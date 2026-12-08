@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { convertExtraSession, getCoreStreamer } from "./providers/index.mjs";
+import { streamProviderEvents } from "./providers/index.mjs";
 
 const DEFAULT_MAX_TOOL_OUTPUT = 4000;
 
@@ -166,70 +166,8 @@ function formatPreviewItem(ev) {
     return null;
 }
 
-function eventOverlapFingerprint(ev) {
-    if (ev.type === "tool.execution_start" || ev.type === "tool.execution_complete") {
-        return `${ev.type}:${ev.data?.toolCallId || ""}`;
-    }
-    if (ev.type === "assistant.message") {
-        const trIds = Array.isArray(ev.data?.toolRequests) ? ev.data.toolRequests.map((t) => t.toolCallId).join(",") : "";
-        return `a:${ev.data?.turnId || ""}:${trIds}:${ev.data?.content || ""}`;
-    }
-    if (ev.type === "user.message") {
-        const attCount = Array.isArray(ev.data?.attachments) ? ev.data.attachments.length : 0;
-        return `u:${attCount}:${ev.data?.content || ""}`;
-    }
-    return "";
-}
-
-function findBoundaryOverlap(prevFps, nextFps) {
-    const maxOverlap = Math.min(prevFps.length, nextFps.length);
-    for (let k = maxOverlap; k >= 1; k -= 1) {
-        let match = true;
-        for (let i = 0; i < k; i += 1) {
-            if (prevFps[prevFps.length - k + i] !== nextFps[i]) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return k;
-    }
-    return 0;
-}
-
 async function runSourceStreamer(session, opts, counters, emit, signal) {
-    const coreStreamer = getCoreStreamer(session.source);
-    if (coreStreamer) {
-        if (session.source === "codex") {
-            const paths = Array.isArray(session.rolloutPaths) && session.rolloutPaths.length > 0
-                ? session.rolloutPaths
-                : [session.filePath];
-            if (paths.length === 1) {
-                return coreStreamer(paths[0], opts, counters, emit, signal);
-            }
-            const emittedFps = [];
-            for (const segPath of paths) {
-                if (signal?.aborted) break;
-                const segEvents = [];
-                const segFps = [];
-                await coreStreamer(segPath, opts, counters, (ev) => {
-                    segEvents.push(ev);
-                    segFps.push(eventOverlapFingerprint(ev));
-                }, signal);
-                const overlap = findBoundaryOverlap(emittedFps, segFps);
-                for (let i = overlap; i < segEvents.length; i += 1) {
-                    emit(segEvents[i]);
-                    emittedFps.push(segFps[i]);
-                }
-            }
-            return;
-        }
-        return coreStreamer(session.filePath, opts, counters, emit, signal);
-    }
-    const extra = await convertExtraSession(session, { signal });
-    if (extra) {
-        counters.skippedLines += extra.skippedLines || 0;
-        for (const ev of extra.rawEvents) emit(ev);
-    }
+    return streamProviderEvents(session, opts, counters, emit, signal);
 }
 
 export async function convertSessionToImportEvents(session, options = {}) {

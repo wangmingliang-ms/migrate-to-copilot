@@ -1,49 +1,14 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { dirname, join, resolve, sep } from "node:path";
-import { homedir } from "node:os";
-import { lstat, readdir, realpath, rmdir, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { lstat, readdir, rmdir, unlink } from "node:fs/promises";
 import { renderUiHtml } from "./ui.mjs";
-import { getAllSessionRoots } from "./providers/index.mjs";
+import { getAllSessionRoots, getProviderDeletePlan } from "./providers/index.mjs";
+import { isPidAlive, resolveConfinedPath, resolveRealRoots } from "./providers/shared.mjs";
 
 function getAllowedRoots() {
     return getAllSessionRoots();
-}
-
-function isPidAlive(pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return err?.code === "EPERM";
-    }
-}
-
-async function resolveAllowedRealPath(targetPath, allowedRoots = getAllowedRoots().deleteRoots) {
-    if (typeof targetPath !== "string" || !targetPath) return null;
-    let realTarget;
-    try {
-        // Resolve the real parent directory and the target (without following a final symlink) so symlinks cannot escape.
-        const st = await lstat(targetPath);
-        const realParent = await realpath(dirname(resolve(targetPath)));
-        realTarget = st.isSymbolicLink() ? resolve(realParent, resolve(targetPath).split(/[\\/]/).pop()) : await realpath(targetPath);
-    } catch {
-        return null;
-    }
-    const normTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
-    for (const root of allowedRoots) {
-        let realRoot;
-        try {
-            realRoot = await realpath(root);
-        } catch {
-            continue;
-        }
-        const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
-        if (normTarget.startsWith(normRoot + sep)) return realTarget;
-    }
-    return null;
 }
 
 function spawnAndObserve(cmd, args, { label, timeoutMs = 1500 }) {
@@ -87,12 +52,14 @@ function spawnAndObserve(cmd, args, { label, timeoutMs = 1500 }) {
 }
 
 export async function revealInFileExplorer(filePath) {
-    const abs = await resolveAllowedRealPath(filePath, getAllowedRoots().revealRoots);
-    if (!abs) {
+    const realRoots = await resolveRealRoots(getAllowedRoots().revealRoots);
+    const ok = await resolveConfinedPath(filePath, realRoots, { kind: "any" });
+    if (!ok) {
         const err = new Error("Path does not exist or is outside allowed session directories.");
         err.statusCode = 400;
         throw err;
     }
+    const abs = ok.realPath;
     if (process.platform === "win32") {
         return spawnAndObserve("explorer.exe", [`/select,${abs}`], { label: "opening File Explorer" });
     }
@@ -122,88 +89,73 @@ async function assertCopilotDirNotInUse(dirPath) {
     }
 }
 
-async function safeRemoveSingleFile(filePath, deleteRoots) {
-    const st = await lstat(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-        const err = new Error("Refusing to delete non-file or symbolic link target.");
+async function safeRemoveSingleFile(filePath, realDeleteRoots) {
+    const ok = await resolveConfinedPath(filePath, realDeleteRoots, { kind: "file" });
+    if (!ok) {
+        const err = new Error("Refusing to delete non-file, symbolic link, or path outside allowed session directories.");
         err.statusCode = 400;
         throw err;
     }
-    const realFile = await resolveAllowedRealPath(filePath, deleteRoots);
-    if (!realFile) {
-        const err = new Error("Refusing to delete path outside allowed session directories.");
-        err.statusCode = 400;
-        throw err;
-    }
-    await unlink(realFile);
-    return realFile;
+    await unlink(ok.realPath);
+    return ok.realPath;
 }
 
-async function safeRemoveSessionDir(dirPath, deleteRoots) {
-    const st = await lstat(dirPath);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-        const err = new Error("Refusing to delete non-directory or symbolic link session folder.");
-        err.statusCode = 400;
-        throw err;
-    }
-    const realDir = await resolveAllowedRealPath(dirPath, deleteRoots);
-    if (!realDir) {
-        const err = new Error("Refusing to delete path outside allowed session directories.");
-        err.statusCode = 400;
-        throw err;
-    }
+async function safeRemoveSessionDir(realDir, realDeleteRoots, removedPaths) {
     const entries = await readdir(realDir, { withFileTypes: true });
     for (const entry of entries) {
         const childPath = join(realDir, entry.name);
         const childSt = await lstat(childPath);
         if (childSt.isSymbolicLink()) {
+            // Unlink the symlink itself without traversing into its target.
             await unlink(childPath);
+            removedPaths.push(childPath);
         } else if (childSt.isDirectory()) {
-            await safeRemoveSessionDir(childPath, deleteRoots);
-        } else {
-            const verifiedChild = await resolveAllowedRealPath(childPath, deleteRoots);
-            if (!verifiedChild) {
+            const ok = await resolveConfinedPath(childPath, realDeleteRoots, { kind: "dir" });
+            if (!ok) {
                 const err = new Error("Refusing to delete path outside allowed session directories.");
                 err.statusCode = 400;
                 throw err;
             }
-            await unlink(verifiedChild);
+            await safeRemoveSessionDir(ok.realPath, realDeleteRoots, removedPaths);
+        } else {
+            const ok = await resolveConfinedPath(childPath, realDeleteRoots, { kind: "file" });
+            if (!ok) {
+                const err = new Error("Refusing to delete path outside allowed session directories.");
+                err.statusCode = 400;
+                throw err;
+            }
+            await unlink(ok.realPath);
+            removedPaths.push(ok.realPath);
         }
     }
-    const verifiedDirAgain = await resolveAllowedRealPath(realDir, deleteRoots);
-    if (!verifiedDirAgain) {
-        const err = new Error("Refusing to delete path outside allowed session directories.");
-        err.statusCode = 400;
-        throw err;
-    }
-    await rmdir(verifiedDirAgain);
-    return verifiedDirAgain;
+    await rmdir(realDir);
+    removedPaths.push(realDir);
+    return realDir;
 }
 
 export async function deleteSessionFiles(sessionMeta, { allowedDeleteRoots } = {}) {
     if (sessionMeta?.deletable === false) {
-        const err = new Error("Deleting SQLite-backed sessions (such as Cursor, Kiro, or OpenCode DB) is not supported to protect their database.");
+        const err = new Error("Deleting this session type is not supported to protect shared storage.");
         err.statusCode = 400;
         throw err;
     }
-    const rawPaths = Array.isArray(sessionMeta?.rolloutPaths) && sessionMeta.rolloutPaths.length > 0
-        ? [...new Set(sessionMeta.rolloutPaths.filter((p) => typeof p === "string" && p))]
-        : (typeof sessionMeta?.filePath === "string" && sessionMeta.filePath ? [sessionMeta.filePath] : []);
-
-    if (!rawPaths.length) {
-        const err = new Error("Missing session file path.");
+    const plan = getProviderDeletePlan(sessionMeta);
+    if (plan.kind === "unsupported") {
+        const err = new Error(plan.reason || "Deleting this session type is not supported.");
         err.statusCode = 400;
         throw err;
     }
-    const deleteRoots = allowedDeleteRoots || getAllowedRoots().deleteRoots;
-    const isCopilotDir = typeof sessionMeta.source === "string" && sessionMeta.source.startsWith("copilot-");
-    const isTaskDir = sessionMeta.source === "cline" || sessionMeta.source === "roo-code";
+    const realDeleteRoots = await resolveRealRoots(allowedDeleteRoots || getAllowedRoots().deleteRoots);
 
-    if (isCopilotDir || isTaskDir) {
-        const target = dirname(resolve(rawPaths[0]));
+    if (plan.kind === "dir") {
+        if (!plan.target) {
+            const err = new Error("Missing session directory path.");
+            err.statusCode = 400;
+            throw err;
+        }
         let st;
         try {
-            st = await lstat(target);
+            st = await lstat(plan.target);
         } catch (err) {
             if (err?.code === "ENOENT") {
                 const notFound = new Error("Session directory no longer exists on disk.");
@@ -212,43 +164,50 @@ export async function deleteSessionFiles(sessionMeta, { allowedDeleteRoots } = {
             }
             throw err;
         }
-        if (st.isSymbolicLink()) {
-            const err = new Error("Refusing to delete symbolic link target.");
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+            const err = new Error("Refusing to delete non-directory or symbolic link target.");
             err.statusCode = 400;
             throw err;
         }
-        const realDir = await resolveAllowedRealPath(target, deleteRoots);
-        if (!realDir) {
+        const ok = await resolveConfinedPath(plan.target, realDeleteRoots, { kind: "dir" });
+        if (!ok) {
             const err = new Error("Refusing to delete path outside allowed session directories.");
             err.statusCode = 400;
             throw err;
         }
-        if (isCopilotDir) {
-            await assertCopilotDirNotInUse(realDir);
+        if (plan.checkCopilotLock) {
+            await assertCopilotDirNotInUse(ok.realPath);
         }
-        const deletedPath = await safeRemoveSessionDir(realDir, deleteRoots);
-        return { deletedPath, deletedPaths: [deletedPath] };
+        const removedPaths = [];
+        try {
+            const deletedPath = await safeRemoveSessionDir(ok.realPath, realDeleteRoots, removedPaths);
+            return { deletedPath, deletedPaths: removedPaths };
+        } catch (err) {
+            err.deletedPaths = removedPaths;
+            if (removedPaths.length > 0) {
+                err.message = `Partially deleted ${removedPaths.length} item(s) inside session directory before failing: ${err.message}`;
+            }
+            throw err;
+        }
     }
 
-    // Antigravity stores both transcript_full.jsonl and transcript.jsonl in the same brain/<uuid>/ folder.
-    const expandedPaths = [...rawPaths];
-    if (sessionMeta.source === "antigravity") {
-        const brainDir = dirname(resolve(rawPaths[0]));
-        for (const siblingName of ["transcript_full.jsonl", "transcript.jsonl"]) {
-            const siblingPath = join(brainDir, siblingName);
-            if (!expandedPaths.includes(siblingPath)) expandedPaths.push(siblingPath);
-        }
+    const rawPaths = Array.isArray(plan.paths) ? [...new Set(plan.paths.filter((p) => typeof p === "string" && p))] : [];
+    if (!rawPaths.length) {
+        const err = new Error("Missing session file path.");
+        err.statusCode = 400;
+        throw err;
     }
 
     // Validate all targets before removing any of them.
     const verified = [];
-    for (const p of expandedPaths) {
+    for (let i = 0; i < rawPaths.length; i += 1) {
+        const p = rawPaths[i];
         let st;
         try {
             st = await lstat(p);
         } catch (err) {
             if (err?.code === "ENOENT") {
-                if (rawPaths.length === 1 && p === rawPaths[0]) {
+                if (i === 0 && (rawPaths.length === 1 || plan.optionalTail)) {
                     const notFound = new Error("Session file no longer exists on disk.");
                     notFound.statusCode = 404;
                     throw notFound;
@@ -257,18 +216,18 @@ export async function deleteSessionFiles(sessionMeta, { allowedDeleteRoots } = {
             }
             throw err;
         }
-        if (st.isSymbolicLink()) {
-            const err = new Error("Refusing to delete symbolic link target.");
+        if (st.isSymbolicLink() || !st.isFile()) {
+            const err = new Error("Refusing to delete non-file or symbolic link target.");
             err.statusCode = 400;
             throw err;
         }
-        const realFile = await resolveAllowedRealPath(p, deleteRoots);
-        if (!realFile) {
+        const ok = await resolveConfinedPath(p, realDeleteRoots, { kind: "file" });
+        if (!ok) {
             const err = new Error("Refusing to delete path outside allowed session directories.");
             err.statusCode = 400;
             throw err;
         }
-        verified.push(realFile);
+        verified.push(ok.realPath);
     }
 
     if (!verified.length) {
@@ -280,7 +239,7 @@ export async function deleteSessionFiles(sessionMeta, { allowedDeleteRoots } = {
     const deletedPaths = [];
     try {
         for (const realFile of verified) {
-            deletedPaths.push(await safeRemoveSingleFile(realFile, deleteRoots));
+            deletedPaths.push(await safeRemoveSingleFile(realFile, realDeleteRoots));
         }
     } catch (err) {
         err.deletedPaths = deletedPaths;
