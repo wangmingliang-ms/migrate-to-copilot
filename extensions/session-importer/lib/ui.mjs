@@ -183,12 +183,13 @@ export function renderUiHtml(apiToken = "") {
   /* Session Row */
   .row {
     display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
-    border-bottom: 1px solid var(--border-muted); cursor: pointer;
-    transition: background 0.1s;
+    border-bottom: 1px solid var(--border-muted);
+    transition: background 0.1s, opacity 0.12s;
   }
   .row:last-child { border-bottom: none; }
   .row:hover { background: var(--bg-hover); }
   .row.selected { background: var(--accent-bg); }
+  .row.deleting { opacity: 0.45; pointer-events: none; }
 
   .app-icon {
     width: 28px; height: 28px; border-radius: 7px; display: flex; align-items: center; justify-content: center;
@@ -517,7 +518,9 @@ const state = {
   collapsedGroups: new Set(),
   ctxSession: null,
   importingKeys: new Set(),
+  deletingKeys: new Set(),
   bulkBusy: false,
+  bulkProgressText: "",
   nextCursor: 0,
   snapshotId: 0,
   hasMore: false,
@@ -771,6 +774,7 @@ function renderRow(s) {
   const imp = state.imported[s.key];
   const isNative = isNativeCopilotSource(s.source);
   const isBusy = state.importingKeys.has(s.key);
+  const isDeleting = state.deletingKeys.has(s.key);
   const selected = state.selectedKey === s.key ? "selected" : "";
   const checked = state.checkedKeys.has(s.key);
   const shortId = s.sessionId.length > 14 ? s.sessionId.slice(0, 12) + "…" : s.sessionId;
@@ -787,8 +791,8 @@ function renderRow(s) {
         + (isBusy ? '<span class="spinner"></span> Importing' : (imp ? 'Re-import' : 'Import'))
       + '</button>';
 
-  return '<div class="row ' + selected + (checked ? ' checked' : '') + '" data-key="' + esc(s.key) + '">'
-    + '<input type="checkbox" class="row-check" data-check-key="' + esc(s.key) + '"' + (checked ? ' checked' : '') + (isBusy ? ' disabled' : '') + ' title="Select session" />'
+  return '<div class="row ' + selected + (checked ? ' checked' : '') + (isDeleting ? ' deleting' : '') + '" data-key="' + esc(s.key) + '">'
+    + '<input type="checkbox" class="row-check" data-check-key="' + esc(s.key) + '"' + (checked ? ' checked' : '') + (isBusy || isDeleting ? ' disabled' : '') + ' title="Select session" />'
     + '<div class="app-icon ' + meta.cls + '" title="' + esc(s.sourceLabel) + '">' + meta.svg + '</div>'
     + '<div class="row-main">'
       + '<div class="row-top">'
@@ -833,7 +837,7 @@ function getCheckedSessions() {
 function renderBulkBar() {
   const bar = $("bulkBar");
   const checked = getCheckedSessions();
-  if (!checked.length) {
+  if (!checked.length && !state.bulkProgressText) {
     bar.classList.remove("open");
     return;
   }
@@ -842,7 +846,10 @@ function renderBulkBar() {
   const allVisibleChecked = visible.length > 0 && visible.every((s) => state.checkedKeys.has(s.key));
   $("bulkSelectAll").checked = allVisibleChecked;
   $("bulkSelectAll").indeterminate = !allVisibleChecked && checked.length > 0;
-  $("bulkCount").textContent = checked.length + " selected";
+  $("bulkSelectAll").disabled = state.bulkBusy;
+  $("bulkCount").innerHTML = state.bulkProgressText
+    ? '<span class="spinner" style="margin-right:6px"></span>' + esc(state.bulkProgressText)
+    : esc(checked.length + " selected");
 
   const importable = checked.filter((s) => !isNativeCopilotSource(s.source));
   const deletable = checked.filter((s) => !s.isCurrent);
@@ -1228,9 +1235,6 @@ $("listPane").addEventListener("click", (e) => {
     renderList();
     return;
   }
-
-  const row = e.target.closest(".row");
-  if (row) openPreview(row.dataset.key);
 });
 
 // Filter Popover toggle
@@ -1282,12 +1286,21 @@ $("deleteModal").addEventListener("click", (e) => { if (e.target === $("deleteMo
 $("deleteModalConfirmBtn").addEventListener("click", async () => {
   const targets = pendingDeleteSessions.slice();
   if (!targets.length) return;
-  $("deleteModalConfirmBtn").disabled = true;
+  pendingDeleteSessions = [];
+  // Close the dialog immediately and show live progress in the bulk bar + dimmed rows.
+  $("deleteModal").classList.remove("open");
   state.bulkBusy = true;
-  renderBulkBar();
+  for (const s of targets) state.deletingKeys.add(s.key);
   let deleted = 0;
   const failed = [];
-  for (const s of targets) {
+  const total = targets.length;
+  state.bulkProgressText = "Deleting 0 / " + total + "…";
+  renderList();
+
+  for (let i = 0; i < total; i += 1) {
+    const s = targets[i];
+    state.bulkProgressText = "Deleting " + (i + 1) + " / " + total + "…";
+    renderBulkBar();
     try {
       const res = await apiFetch("/api/delete-session", {
         method: "POST",
@@ -1306,11 +1319,13 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
       }
     } catch (err) {
       failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Delete failed"));
+    } finally {
+      state.deletingKeys.delete(s.key);
+      renderList();
     }
   }
-  pendingDeleteSessions = [];
   state.bulkBusy = false;
-  $("deleteModal").classList.remove("open");
+  state.bulkProgressText = "";
   renderList();
   if (deleted > 0) toast("Deleted " + deleted + " session" + (deleted > 1 ? "s" : "") + " from disk.", "ok");
   if (failed.length) toast("Failed to delete " + failed.length + " session(s): " + failed.join("; "), "err");
