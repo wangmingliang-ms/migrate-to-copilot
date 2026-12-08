@@ -1207,7 +1207,7 @@ $("listPane").addEventListener("click", (e) => {
       else state.checkedKeys.delete(key);
     }
     state.lastCheckedKey = key;
-    renderList();
+    syncCheckedDom();
     return;
   }
 
@@ -1331,6 +1331,17 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
   if (failed.length) toast("Failed to delete " + failed.length + " session(s): " + failed.join("; "), "err");
 });
 
+function syncCheckedDom() {
+  for (const row of $("listPane").querySelectorAll(".row[data-key]")) {
+    const k = row.dataset.key;
+    const isChecked = state.checkedKeys.has(k);
+    row.classList.toggle("checked", isChecked);
+    const cb = row.querySelector("[data-check-key]");
+    if (cb && cb.checked !== isChecked) cb.checked = isChecked;
+  }
+  renderBulkBar();
+}
+
 // Bulk Action Bar handlers
 $("bulkSelectAll").addEventListener("change", (e) => {
   const visible = visibleSessions();
@@ -1339,12 +1350,12 @@ $("bulkSelectAll").addEventListener("change", (e) => {
   } else {
     for (const s of visible) state.checkedKeys.delete(s.key);
   }
-  renderList();
+  syncCheckedDom();
 });
 $("bulkClearBtn").addEventListener("click", () => {
   state.checkedKeys.clear();
   state.lastCheckedKey = null;
-  renderList();
+  syncCheckedDom();
 });
 $("bulkCopyIdsBtn").addEventListener("click", () => {
   const checked = getCheckedSessions();
