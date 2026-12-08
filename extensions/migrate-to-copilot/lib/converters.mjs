@@ -568,6 +568,21 @@ function eventOverlapFingerprint(ev) {
     return "";
 }
 
+function findBoundaryOverlap(prevFps, nextFps) {
+    const maxOverlap = Math.min(prevFps.length, nextFps.length);
+    for (let k = maxOverlap; k >= 1; k -= 1) {
+        let match = true;
+        for (let i = 0; i < k; i += 1) {
+            if (prevFps[prevFps.length - k + i] !== nextFps[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return k;
+    }
+    return 0;
+}
+
 async function runSourceStreamer(session, opts, counters, emit, signal) {
     if (session.source === "codex") {
         const paths = Array.isArray(session.rolloutPaths) && session.rolloutPaths.length > 0
@@ -576,17 +591,20 @@ async function runSourceStreamer(session, opts, counters, emit, signal) {
         if (paths.length === 1) {
             return streamCodexRecords(paths[0], opts, counters, emit, signal);
         }
-        const seenPrior = new Set();
+        const emittedFps = [];
         for (const segPath of paths) {
             if (signal?.aborted) break;
-            const segFingerprints = [];
+            const segEvents = [];
+            const segFps = [];
             await streamCodexRecords(segPath, opts, counters, (ev) => {
-                const fp = eventOverlapFingerprint(ev);
-                if (fp && seenPrior.has(fp)) return;
-                if (fp) segFingerprints.push(fp);
-                emit(ev);
+                segEvents.push(ev);
+                segFps.push(eventOverlapFingerprint(ev));
             }, signal);
-            for (const fp of segFingerprints) seenPrior.add(fp);
+            const overlap = findBoundaryOverlap(emittedFps, segFps);
+            for (let i = overlap; i < segEvents.length; i += 1) {
+                emit(segEvents[i]);
+                emittedFps.push(segFps[i]);
+            }
         }
         return;
     }

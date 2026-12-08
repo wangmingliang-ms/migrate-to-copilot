@@ -700,8 +700,11 @@ function scheduleCountsPoll() {
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       state.countsPollFailures = 0;
-      if (data.snapshotId && data.superseded) {
-        state.snapshotId = data.snapshotId;
+      if (data.superseded) {
+        if (!state.bulkBusy && !state.loading && !state.loadingMore && state.sessions.length <= PAGE_SIZE) {
+          loadSessions({ force: false, append: false });
+        }
+        return;
       }
       if (data.counts) state.sourceCounts = data.counts;
       if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }

@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { open, readdir, readFile, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstat, open, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { getCopilotHome, makeSessionKey } from "./state.mjs";
-import { EXTRA_PROVIDER_IDS, hydrateExtraEntry, indexAllExtraProviders } from "./providers/extra.mjs";
+import { EXTRA_PROVIDER_IDS, getExtraSessionRoots, hydrateExtraEntry, indexAllExtraProviders } from "./providers/extra.mjs";
 
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 32 * 1024;
@@ -339,6 +339,7 @@ async function collectFilesRecursive(dir, predicate, results = [], warnings = []
         return results;
     }
     for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const full = join(dir, entry.name);
         if (entry.isDirectory()) {
             await collectFilesRecursive(full, predicate, results, warnings);
@@ -349,16 +350,73 @@ async function collectFilesRecursive(dir, predicate, results = [], warnings = []
     return results;
 }
 
+function getAllowedReadRoots() {
+    const core = [
+        resolve(homedir(), ".codex", "sessions"),
+        resolve(homedir(), ".claude", "projects"),
+        resolve(getCopilotHome(), "session-state"),
+    ];
+    return [...core, ...getExtraSessionRoots().revealRoots];
+}
+
+async function validateRealFileUnderRoots(filePath, roots) {
+    if (typeof filePath !== "string" || !filePath) return null;
+    try {
+        const st = await lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+        const realFile = await realpath(filePath);
+        const normFile = process.platform === "win32" ? realFile.toLowerCase() : realFile;
+        for (const root of roots) {
+            let realRoot;
+            try {
+                realRoot = await realpath(root);
+            } catch {
+                continue;
+            }
+            const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+            if (normFile.startsWith(normRoot + sep)) return { realFile, st };
+        }
+    } catch {
+        // ignore unreadable/missing
+    }
+    return null;
+}
+
+export async function assertSessionPathsInAllowedRoots(session) {
+    const roots = getAllowedReadRoots();
+    const candidates = Array.isArray(session?.rolloutPaths) && session.rolloutPaths.length > 0
+        ? session.rolloutPaths
+        : (session?.filePath ? [session.filePath] : []);
+    if (!candidates.length) {
+        const err = new Error("Session file path is missing.");
+        err.statusCode = 400;
+        throw err;
+    }
+    const validated = [];
+    for (const p of candidates) {
+        const ok = await validateRealFileUnderRoots(p, roots);
+        if (!ok) {
+            const err = new Error("Refusing to read session file outside allowed session directories or via symlink.");
+            err.statusCode = 400;
+            throw err;
+        }
+        validated.push(ok.realFile);
+    }
+    return {
+        ...session,
+        filePath: validated[validated.length - 1],
+        ...(validated.length > 1 ? { rolloutPaths: validated } : {}),
+    };
+}
+
 async function indexCodex(warnings) {
     const root = join(homedir(), ".codex", "sessions");
     const files = await collectFilesRecursive(root, (name) => name.endsWith(".jsonl"), [], warnings);
     const out = [];
     for (const filePath of files) {
-        try {
-            const st = await stat(filePath);
-            if (st.size > 0) out.push({ kind: "codex", filePath, size: st.size, mtimeMs: st.mtimeMs });
-        } catch {
-            // Skip unreadable file.
+        const ok = await validateRealFileUnderRoots(filePath, [root]);
+        if (ok && ok.st.size > 0) {
+            out.push({ kind: "codex", filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
         }
     }
     return out;
@@ -377,7 +435,7 @@ async function indexClaude(warnings) {
     }
     const out = [];
     for (const dir of projectDirs) {
-        if (!dir.isDirectory()) continue;
+        if (!dir.isDirectory() || dir.isSymbolicLink()) continue;
         const projPath = join(root, dir.name);
         let files;
         try {
@@ -386,13 +444,11 @@ async function indexClaude(warnings) {
             continue;
         }
         for (const f of files) {
-            if (!f.isFile() || !f.name.endsWith(".jsonl") || f.name.startsWith("agent-")) continue;
+            if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl") || f.name.startsWith("agent-")) continue;
             const filePath = join(projPath, f.name);
-            try {
-                const st = await stat(filePath);
-                if (st.size > 0) out.push({ kind: "claude", filePath, size: st.size, mtimeMs: st.mtimeMs });
-            } catch {
-                // Skip unreadable file.
+            const ok = await validateRealFileUnderRoots(filePath, [root]);
+            if (ok && ok.st.size > 0) {
+                out.push({ kind: "claude", filePath: ok.realFile, size: ok.st.size, mtimeMs: ok.st.mtimeMs });
             }
         }
     }
@@ -410,35 +466,28 @@ async function indexCopilot(warnings) {
         }
         return [];
     }
-    const dirs = entries.filter((e) => e.isDirectory() && !e.name.startsWith("."));
+    const dirs = entries.filter((e) => e.isDirectory() && !e.isSymbolicLink() && !e.name.startsWith("."));
     const out = [];
     const BATCH = 64;
     for (let i = 0; i < dirs.length; i += BATCH) {
         const chunk = await Promise.all(dirs.slice(i, i + BATCH).map(async (entry) => {
             const dirPath = join(root, entry.name);
             const filePath = join(dirPath, "events.jsonl");
-            try {
-                const evStat = await stat(filePath);
-                if (evStat.size === 0) return null;
-                let yamlMtimeMs = 0;
-                try {
-                    yamlMtimeMs = (await stat(join(dirPath, "workspace.yaml"))).mtimeMs;
-                } catch {
-                    // workspace.yaml optional
-                }
-                return {
-                    kind: "copilot",
-                    id: entry.name,
-                    dirPath,
-                    filePath,
-                    size: evStat.size,
-                    mtimeMs: evStat.mtimeMs,
-                    yamlMtimeMs,
-                    birthtimeMs: evStat.birthtimeMs || evStat.mtimeMs,
-                };
-            } catch {
-                return null;
-            }
+            const ok = await validateRealFileUnderRoots(filePath, [root]);
+            if (!ok || ok.st.size === 0) return null;
+            let yamlMtimeMs = 0;
+            const yamlOk = await validateRealFileUnderRoots(join(dirPath, "workspace.yaml"), [root]);
+            if (yamlOk) yamlMtimeMs = yamlOk.st.mtimeMs;
+            return {
+                kind: "copilot",
+                id: entry.name,
+                dirPath,
+                filePath: ok.realFile,
+                size: ok.st.size,
+                mtimeMs: ok.st.mtimeMs,
+                yamlMtimeMs,
+                birthtimeMs: ok.st.birthtimeMs || ok.st.mtimeMs,
+            };
         }));
         for (const item of chunk) if (item) out.push(item);
     }
