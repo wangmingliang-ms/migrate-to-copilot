@@ -624,10 +624,11 @@ function toast(msg, kind = "ok", { copyValue = "" } = {}) {
   }
 }
 
-async function copyText(text, label = "Copied") {
+async function copyText(text, label = "Copied", { showValue = true } = {}) {
+  const msg = showValue ? (label + ": " + text) : label;
   try {
     await navigator.clipboard.writeText(text);
-    toast(label + ": " + text);
+    toast(msg);
   } catch {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -635,7 +636,7 @@ async function copyText(text, label = "Copied") {
     ta.select();
     document.execCommand("copy");
     ta.remove();
-    toast(label + ": " + text);
+    toast(msg);
   }
 }
 
@@ -909,6 +910,39 @@ function renderList() {
   }).join("") + footerHtml;
 }
 
+function syncSelectedDom() {
+  for (const row of $("listPane").querySelectorAll(".row[data-key]")) {
+    row.classList.toggle("selected", row.dataset.key === state.selectedKey);
+  }
+}
+
+function patchRowDom(key) {
+  const s = state.sessions.find((x) => x.key === key);
+  const el = $("listPane").querySelector('.row[data-key="' + CSS.escape(key) + '"]');
+  if (el && s) {
+    el.outerHTML = renderRow(s);
+  }
+  renderBulkBar();
+}
+
+function removeRowDom(key) {
+  const el = $("listPane").querySelector('.row[data-key="' + CSS.escape(key) + '"]');
+  if (el) {
+    const group = el.closest(".group");
+    el.remove();
+    if (group) {
+      const remaining = group.querySelectorAll(".row").length;
+      if (remaining === 0) group.remove();
+      else {
+        const badge = group.querySelector(".group-badge");
+        if (badge) badge.textContent = String(remaining);
+      }
+    }
+  }
+  renderPills();
+  renderBulkBar();
+}
+
 let previewAbort = null;
 
 async function openPreview(key) {
@@ -920,7 +954,7 @@ async function openPreview(key) {
   previewAbort = controller;
 
   state.selectedKey = key;
-  renderList();
+  syncSelectedDom();
   $("detailPane").classList.add("open");
   $("detailTitle").textContent = s.title;
   const imp = state.imported[s.key];
@@ -1025,7 +1059,7 @@ async function runImport(key, overrideOpts = null) {
   if (!s || state.importingKeys.has(key)) return;
 
   state.importingKeys.add(key);
-  renderList();
+  patchRowDom(key);
   if (state.selectedKey === key) $("detailImportBtn").disabled = true;
 
   const options = overrideOpts || {
@@ -1048,7 +1082,7 @@ async function runImport(key, overrideOpts = null) {
     toast("Import failed: " + err.message, "err");
   } finally {
     state.importingKeys.delete(key);
-    renderList();
+    patchRowDom(key);
     if (state.selectedKey === key) openPreview(key);
   }
 }
@@ -1060,7 +1094,8 @@ async function loadSessions({ force = false, append = false } = {}) {
   const seq = ++state.requestSeq;
   if (append) {
     state.loadingMore = true;
-    renderList();
+    const sentinel = document.getElementById("loadMoreSentinel");
+    if (sentinel) sentinel.innerHTML = '<span class="spinner"></span> Loading more sessions...';
   } else {
     state.loading = true;
     state.loadError = null;
@@ -1163,7 +1198,7 @@ $("closeDetailBtn").addEventListener("click", () => {
   state.previewSeq += 1;
   $("detailPane").classList.remove("open");
   state.selectedKey = null;
-  renderList();
+  syncSelectedDom();
 });
 $("detailImportBtn").addEventListener("click", () => state.selectedKey && runImport(state.selectedKey));
 $("detailImportedResult").addEventListener("click", (e) => {
@@ -1235,10 +1270,11 @@ $("listPane").addEventListener("click", (e) => {
   const gh = e.target.closest(".group-header");
   if (gh) {
     const gid = gh.parentElement.dataset.group;
-    if (state.collapsedGroups.has(gid)) state.collapsedGroups.delete(gid);
+    const isCollapsed = state.collapsedGroups.has(gid);
+    if (isCollapsed) state.collapsedGroups.delete(gid);
     else state.collapsedGroups.add(gid);
+    gh.parentElement.classList.toggle("collapsed", !isCollapsed);
     state.suppressScrollUntil = Date.now() + 250;
-    renderList();
     return;
   }
 
@@ -1303,17 +1339,22 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
   // Close the dialog immediately and show live progress in the bulk bar + dimmed rows.
   $("deleteModal").classList.remove("open");
   state.bulkBusy = true;
-  for (const s of targets) state.deletingKeys.add(s.key);
+  for (const s of targets) {
+    state.deletingKeys.add(s.key);
+    const el = $("listPane").querySelector('.row[data-key="' + CSS.escape(s.key) + '"]');
+    if (el) el.classList.add("deleting");
+  }
   let deleted = 0;
   const failed = [];
   const total = targets.length;
   state.bulkProgressText = "Deleting 0 / " + total + "…";
-  renderList();
+  renderBulkBar();
 
   for (let i = 0; i < total; i += 1) {
     const s = targets[i];
     state.bulkProgressText = "Deleting " + (i + 1) + " / " + total + "…";
     renderBulkBar();
+    let removed = false;
     try {
       const res = await apiFetch("/api/delete-session", {
         method: "POST",
@@ -1323,6 +1364,7 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Delete failed");
       deleted += 1;
+      removed = true;
       state.sessions = state.sessions.filter((x) => x.key !== s.key);
       state.checkedKeys.delete(s.key);
       if (state.sourceCounts && state.sourceCounts[s.source] > 0) state.sourceCounts[s.source] -= 1;
@@ -1334,12 +1376,14 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
       failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Delete failed"));
     } finally {
       state.deletingKeys.delete(s.key);
-      renderList();
+      if (removed) removeRowDom(s.key);
+      else patchRowDom(s.key);
     }
   }
   state.bulkBusy = false;
   state.bulkProgressText = "";
-  renderList();
+  if (!visibleSessions().length) renderList();
+  else renderBulkBar();
   if (deleted > 0) toast("Deleted " + deleted + " session" + (deleted > 1 ? "s" : "") + " from disk.", "ok");
   if (failed.length) toast("Failed to delete " + failed.length + " session(s): " + failed.join("; "), "err");
 });
@@ -1373,12 +1417,12 @@ $("bulkClearBtn").addEventListener("click", () => {
 $("bulkCopyIdsBtn").addEventListener("click", () => {
   const checked = getCheckedSessions();
   if (!checked.length) return;
-  copyText(checked.map((s) => s.sessionId).join("\\n"), "Copied " + checked.length + " Session IDs");
+  copyText(checked.map((s) => s.sessionId).join("\\n"), "Copied " + checked.length + " session ID" + (checked.length > 1 ? "s" : ""), { showValue: false });
 });
 $("bulkCopyPathsBtn").addEventListener("click", () => {
   const checked = getCheckedSessions();
   if (!checked.length) return;
-  copyText(checked.map((s) => s.filePath).join("\\n"), "Copied " + checked.length + " File Paths");
+  copyText(checked.map((s) => s.filePath).join("\\n"), "Copied " + checked.length + " file path" + (checked.length > 1 ? "s" : ""), { showValue: false });
 });
 $("bulkDeleteBtn").addEventListener("click", () => {
   const checked = getCheckedSessions();
@@ -1388,9 +1432,12 @@ $("bulkImportBtn").addEventListener("click", async () => {
   const targets = getCheckedSessions().filter((s) => !isNativeCopilotSource(s.source) && !state.importingKeys.has(s.key));
   if (!targets.length || state.bulkBusy) return;
   state.bulkBusy = true;
-  // Mark all selected importable rows as importing (spinner + disabled) while processing sequentially.
-  for (const s of targets) state.importingKeys.add(s.key);
-  renderList();
+  const total = targets.length;
+  state.bulkProgressText = "Importing 0 / " + total + "…";
+  for (const s of targets) {
+    state.importingKeys.add(s.key);
+    patchRowDom(s.key);
+  }
 
   const options = {
     includeTools: $("optTools").checked,
@@ -1399,7 +1446,10 @@ $("bulkImportBtn").addEventListener("click", async () => {
   };
   let succeeded = 0;
   const failed = [];
-  for (const s of targets) {
+  for (let i = 0; i < total; i += 1) {
+    const s = targets[i];
+    state.bulkProgressText = "Importing " + (i + 1) + " / " + total + "…";
+    renderBulkBar();
     try {
       const res = await apiFetch("/api/import", {
         method: "POST",
@@ -1415,11 +1465,12 @@ $("bulkImportBtn").addEventListener("click", async () => {
       failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Import failed"));
     } finally {
       state.importingKeys.delete(s.key);
-      renderList();
+      patchRowDom(s.key);
     }
   }
   state.bulkBusy = false;
-  renderList();
+  state.bulkProgressText = "";
+  renderBulkBar();
   if (succeeded > 0) toast("Imported " + succeeded + " session" + (succeeded > 1 ? "s" : "") + " into new Copilot sessions.", "ok");
   if (failed.length) toast("Failed to import " + failed.length + " session(s): " + failed.join("; "), "err");
 });
