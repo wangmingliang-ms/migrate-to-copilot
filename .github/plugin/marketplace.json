@@ -1,7 +1,7 @@
 {
-  "name": "copilot-session-importer",
+  "name": "migrate-to-copilot",
   "metadata": {
-    "description": "GitHub Copilot Canvas plugin for browsing, previewing, importing, and opening Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions.",
+    "description": "GitHub Copilot Canvas plugin for migrating and opening Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
     "version": "1.0.0"
   },
   "owner": {
@@ -10,9 +10,9 @@
   },
   "plugins": [
     {
-      "name": "session-importer",
+      "name": "migrate-to-copilot",
       "source": ".",
-      "description": "Browse, filter by workspace/provider, preview, import, and open Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
+      "description": "Browse, filter by workspace/provider, preview, migrate, and open Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
       "version": "1.0.0"
     }
   ]

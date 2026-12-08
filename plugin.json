@@ -1,17 +1,18 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "session-importer",
-  "description": "Browse, filter by workspace/provider, preview, import, and open Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
+  "name": "migrate-to-copilot",
+  "description": "Browse, filter by workspace/provider, preview, migrate, and open Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
   "version": "1.0.0",
   "author": {
     "name": "Miller Wang",
     "url": "https://github.com/wangmingliang-ms"
   },
-  "repository": "https://github.com/wangmingliang-ms/copilot-session-importer",
+  "repository": "https://github.com/wangmingliang-ms/migrate-to-copilot",
   "license": "MIT",
   "keywords": [
     "canvas",
     "copilot-extension",
+    "migrate-to-copilot",
     "session-import",
     "codex",
     "claude-code",
@@ -20,7 +21,7 @@
   "extensions": {
     "com.github.awesome-copilot": {
       "extensions": [
-        "./extensions/session-importer"
+        "./extensions/migrate-to-copilot"
       ]
     }
   }

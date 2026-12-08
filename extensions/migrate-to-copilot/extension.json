@@ -3,9 +3,9 @@
   "initialization": "module",
   "canvases": [
     {
-      "id": "session-importer",
-      "displayName": "Session Importer",
-      "description": "Browse, group, preview, and import Codex, Claude Code, and Copilot CLI/SDK sessions into a new GitHub Copilot session.",
+      "id": "migrate-to-copilot",
+      "displayName": "Migrate to Copilot",
+      "description": "Browse, group, preview, migrate, and open Codex, Claude Code, and Copilot CLI/SDK sessions in GitHub Copilot.",
       "actions": [
         {
           "name": "list_sessions",

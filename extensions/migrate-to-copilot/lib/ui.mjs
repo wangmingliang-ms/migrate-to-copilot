@@ -4,7 +4,7 @@ export function renderUiHtml(apiToken = "") {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Session Importer</title>
+<title>Migrate to Copilot</title>
 <style>
   :root {
     --bg: #0d1117;
