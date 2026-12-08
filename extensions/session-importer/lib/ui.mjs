@@ -366,10 +366,10 @@ export function renderUiHtml(apiToken = "") {
           <div class="filter-section">
             <span class="filter-label">Group by</span>
             <select id="groupBy" class="select" style="width:100%">
-              <option value="none" selected>None (Newest First)</option>
+              <option value="date" selected>Date</option>
               <option value="project">Workspace / Folder</option>
               <option value="source">Provider</option>
-              <option value="date">Date</option>
+              <option value="none">None (Flat)</option>
             </select>
           </div>
           <div class="ctx-sep" style="margin:0"></div>
@@ -508,7 +508,7 @@ const state = {
   sourceFilter: "all",
   workspaceFilter: "",
   workspaces: [],
-  groupBy: "none",
+  groupBy: "date",
   search: "",
   hideCopilotApp: true,
   hideImported: false,
@@ -570,14 +570,15 @@ function relTime(ms) {
   return new Date(ms).toLocaleDateString();
 }
 
+const DATE_BUCKET_ORDER = { "Today": 0, "This Week": 1, "This Month": 2, "Older": 3 };
+
 function dateBucket(ms) {
   const now = new Date();
   const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const day = 86400000;
   if (ms >= startToday) return "Today";
-  if (ms >= startToday - day) return "Yesterday";
-  if (ms >= startToday - 7 * day) return "Last 7 Days";
-  if (ms >= startToday - 30 * day) return "Last 30 Days";
+  if (ms >= startToday - 7 * day) return "This Week";
+  if (ms >= startToday - 30 * day) return "This Month";
   return "Older";
 }
 
@@ -627,16 +628,29 @@ function toast(msg, kind = "ok", { copyValue = "" } = {}) {
 async function copyText(text, label = "Copied", { showValue = true } = {}) {
   const msg = showValue ? (label + ": " + text) : label;
   try {
-    await navigator.clipboard.writeText(text);
-    toast(msg);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast(msg);
+      return;
+    }
+    throw new Error("Clipboard API unavailable");
   } catch {
     const ta = document.createElement("textarea");
     ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand("copy");
-    ta.remove();
-    toast(msg);
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      ta.remove();
+    }
+    if (ok) toast(msg);
+    else toast("Failed to copy to clipboard. Please copy manually.", "err");
   }
 }
 
@@ -668,17 +682,24 @@ function scheduleCountsPoll() {
       const res = await apiFetch("/api/counts");
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      // Ignore stale count responses from a superseded catalog snapshot.
+      if (state.snapshotId && data.snapshotId && data.snapshotId !== state.snapshotId) {
+        scheduleCountsPoll();
+        return;
+      }
       state.countsPollFailures = 0;
       if (data.counts) state.sourceCounts = data.counts;
       if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
       state.countsReady = Boolean(data.countsReady);
       state.countsError = data.countsError || null;
+      if (state.countsError) toast("Background count scan error: " + state.countsError, "err");
       renderPills();
       if (!state.countsReady && !state.countsError) scheduleCountsPoll();
     } catch (err) {
       state.countsPollFailures += 1;
       if (state.countsPollFailures >= 5) {
         state.countsError = err?.message || "Background count scan failed";
+        toast("Background count scan failed: " + state.countsError, "err");
         renderPills();
       } else {
         scheduleCountsPoll();
@@ -728,7 +749,7 @@ function renderPills() {
       const label = k === "all" ? "All" : meta.label;
       const icon = meta ? meta.svg : "";
       const active = state.sourceFilter === k ? "active" : "";
-      const isExact = state.countsReady || k === "codex" || k === "claude";
+      const isExact = state.countsReady;
       const rawCount = k === "all" ? totalVisible : (c[k] || 0);
       const countText = isExact ? String(rawCount) : (rawCount + "+");
       return '<button class="pill ' + active + '" data-src="' + k + '">' + icon + '<span>' + esc(label) + '</span>'
@@ -760,7 +781,9 @@ function groupSessions(list) {
     if (s.updatedAtMs > g.latestMs) g.latestMs = s.updatedAtMs;
   }
   const groups = Array.from(map.values());
-  if (state.groupBy !== "date") {
+  if (state.groupBy === "date") {
+    groups.sort((a, b) => (DATE_BUCKET_ORDER[a.id] ?? 99) - (DATE_BUCKET_ORDER[b.id] ?? 99));
+  } else {
     groups.sort((a, b) => b.latestMs - a.latestMs);
   }
   return groups;
@@ -832,7 +855,7 @@ function maybeAutoLoadMore() {
 }
 
 function getCheckedSessions() {
-  return state.sessions.filter((s) => state.checkedKeys.has(s.key));
+  return visibleSessions().filter((s) => state.checkedKeys.has(s.key));
 }
 
 function renderBulkBar() {
@@ -874,6 +897,8 @@ function renderList() {
   if (!list.length) {
     if (state.loading) {
       $("listPane").innerHTML = '<div class="empty"><span class="spinner"></span> Loading sessions...</div>';
+    } else if (state.hasMore) {
+      $("listPane").innerHTML = '<div class="empty">All loaded sessions on this page are hidden by current filters.<div style="margin-top:10px"><button class="btn btn-sm" id="loadMoreBtn">Load more</button></div></div>';
     } else {
       $("listPane").innerHTML = '<div class="empty">No matching sessions found. Try clearing filters or unchecking "Hide Copilot App".</div>';
     }
@@ -998,14 +1023,15 @@ async function openPreview(key) {
   $("previewBody").innerHTML = '<div class="empty"><span class="spinner"></span> Loading conversation preview...</div>';
 
   try {
-    const res = await apiFetch("/api/preview?key=" + encodeURIComponent(key), { signal: controller.signal });
+    const previewUrl = "/api/preview?key=" + encodeURIComponent(key) + (s.filePath ? "&filePath=" + encodeURIComponent(s.filePath) : "");
+    const res = await apiFetch(previewUrl, { signal: controller.signal });
     const data = await res.json();
     if (seq !== state.previewSeq || state.selectedKey !== key) return;
     if (!res.ok) throw new Error(data.error || "Failed to load preview");
     const sum = data.summary;
     const skippedNote = data.skippedLines > 0 ? ' · ' + esc(data.skippedLines) + ' malformed line(s) skipped' : '';
     const summaryHtml = '<div style="font-size:11.5px;color:var(--fg-muted);margin-bottom:4px">'
-      + 'Total: <strong>' + esc(sum.totalEvents) + '</strong> events ('
+      + 'Source preview: <strong>' + esc(sum.totalEvents) + '</strong> raw events ('
       + esc(sum.userMessages) + ' user, ' + esc(sum.assistantMessages) + ' assistant, ' + esc(sum.toolCalls) + ' tool calls)'
       + (data.truncated ? ' — showing first ' + esc(data.preview.length) + ' items' : '')
       + skippedNote
@@ -1040,7 +1066,12 @@ async function openInCopilotApp(deepLink) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Failed to launch Copilot App link");
-    toast("Handed off session link to GitHub Copilot App.", "ok");
+    toast(
+      data.uncertain
+        ? "Requested GitHub Copilot App to open session (launcher handoff unconfirmed)."
+        : "Handed off session link to GitHub Copilot App.",
+      "ok",
+    );
   } catch (err) {
     toast("Could not open deep link: " + err.message, "err");
   }
@@ -1075,17 +1106,19 @@ async function runImport(key, overrideOpts = null) {
     const res = await apiFetch("/api/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, options }),
+      body: JSON.stringify({ key, filePath: s.filePath, options }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Import failed");
     if (data.record) state.imported[key] = data.record;
+    if (state.hideImported && data.record) state.checkedKeys.delete(key);
     showImportModal(s, data);
   } catch (err) {
     toast("Import failed: " + err.message, "err");
   } finally {
     state.importingKeys.delete(key);
-    patchRowDom(key);
+    if (state.hideImported && state.imported[key]) renderList();
+    else patchRowDom(key);
     if (state.selectedKey === key) openPreview(key);
   }
 }
@@ -1129,6 +1162,12 @@ async function loadSessions({ force = false, append = false } = {}) {
     if (!res.ok) throw new Error(data.error || "Failed to load sessions");
     if (seq !== state.requestSeq) return;
 
+    if (data.snapshotExpired && append) {
+      state.loadingMore = false;
+      loadSessions({ force: false, append: false });
+      return;
+    }
+
     const incoming = data.sessions || [];
     if (append) {
       const seen = new Set(state.sessions.map((s) => s.key));
@@ -1143,6 +1182,9 @@ async function loadSessions({ force = false, append = false } = {}) {
     }
     mergeImportedState(data.imported);
     if (data.stateError) toast(data.stateError, "err");
+    if (!append && Array.isArray(data.warnings) && data.warnings.length) {
+      toast("Discovery warning: " + data.warnings.join("; "), "err");
+    }
     state.nextCursor = data.nextCursor || 0;
     state.snapshotId = data.snapshotId || state.snapshotId;
     state.hasMore = Boolean(data.hasMore);
@@ -1150,6 +1192,7 @@ async function loadSessions({ force = false, append = false } = {}) {
     if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
     state.countsReady = Boolean(data.countsReady);
     state.countsError = data.countsError || null;
+    if (state.countsError) toast("Background count scan error: " + state.countsError, "err");
     if (!state.countsReady && !state.countsError) scheduleCountsPoll();
   } catch (err) {
     if (seq === state.requestSeq) {
@@ -1378,7 +1421,7 @@ $("deleteModalConfirmBtn").addEventListener("click", async () => {
       const res = await apiFetch("/api/delete-session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: s.key }),
+        body: JSON.stringify({ key: s.key, filePath: s.filePath }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Delete failed");
@@ -1475,7 +1518,8 @@ $("bulkImportBtn").addEventListener("click", async () => {
     maxToolOutputChars: $("optTruncate").checked ? 4000 : 0,
     includeImages: $("optImages").checked,
   };
-  let succeeded = 0;
+  const succeededItems = [];
+  const warningsAll = [];
   const failed = [];
   for (let i = 0; i < total; i += 1) {
     const s = targets[i];
@@ -1485,24 +1529,43 @@ $("bulkImportBtn").addEventListener("click", async () => {
       const res = await apiFetch("/api/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: s.key, options }),
+        body: JSON.stringify({ key: s.key, filePath: s.filePath, options }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Import failed");
       if (data.record) state.imported[s.key] = data.record;
       state.checkedKeys.delete(s.key);
-      succeeded += 1;
+      succeededItems.push({ source: s, data });
+      if (Array.isArray(data.warnings) && data.warnings.length) {
+        warningsAll.push(s.title.slice(0, 30) + ": " + data.warnings.join(" "));
+      }
     } catch (err) {
       failed.push(s.title.slice(0, 30) + ": " + (err?.message || "Import failed"));
     } finally {
       state.importingKeys.delete(s.key);
-      patchRowDom(s.key);
+      if (!state.hideImported) patchRowDom(s.key);
     }
   }
   state.bulkBusy = false;
   state.bulkProgressText = "";
-  renderBulkBar();
-  if (succeeded > 0) toast("Imported " + succeeded + " session" + (succeeded > 1 ? "s" : "") + " into new Copilot sessions.", "ok");
+  if (state.hideImported) renderList();
+  else renderBulkBar();
+  if (succeededItems.length === 1) {
+    showImportModal(succeededItems[0].source, succeededItems[0].data);
+  } else if (succeededItems.length > 1) {
+    const last = succeededItems[succeededItems.length - 1];
+    lastImportResult = last.data;
+    $("importModalDesc").textContent =
+      "Imported " + succeededItems.length + " sessions into new Copilot sessions."
+      + (warningsAll.length ? " Warnings: " + warningsAll.join(" | ") : "");
+    $("importModalMeta").textContent = succeededItems
+      .map((item) => item.source.title.slice(0, 40) + " -> " + item.data.newSessionId + " (" + item.data.resumeCommand + ")")
+      .join("\\n");
+    $("importModal").classList.add("open");
+  }
+  if (warningsAll.length && succeededItems.length <= 1) {
+    toast("Import warnings: " + warningsAll.join("; "), "err");
+  }
   if (failed.length) toast("Failed to import " + failed.length + " session(s): " + failed.join("; "), "err");
 });
 
