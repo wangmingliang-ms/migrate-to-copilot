@@ -10,6 +10,19 @@ const ALLOWED_SESSION_ROOTS = [
     resolve(homedir(), ".codex", "sessions"),
     resolve(homedir(), ".claude", "projects"),
     resolve(homedir(), ".copilot", "session-state"),
+    resolve(homedir(), ".gemini", "tmp"),
+    resolve(homedir(), ".gemini", "antigravity", "brain"),
+    resolve(process.env.CODEBUDDY_CONFIG_DIR || resolve(homedir(), ".codebuddy"), "projects"),
+    resolve(homedir(), ".local", "share", "opencode", "storage"),
+    ...(process.env.LOCALAPPDATA ? [resolve(process.env.LOCALAPPDATA, "opencode", "storage")] : []),
+    ...(process.env.APPDATA ? [
+        resolve(process.env.APPDATA, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
+        resolve(process.env.APPDATA, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
+    ] : []),
+    resolve(homedir(), "Library", "Application Support", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
+    resolve(homedir(), "Library", "Application Support", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
+    resolve(homedir(), ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "tasks"),
+    resolve(homedir(), ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "tasks"),
 ];
 
 function isPidAlive(pid) {
@@ -124,6 +137,11 @@ async function assertCopilotDirNotInUse(dirPath) {
 }
 
 export async function deleteSessionFiles(sessionMeta) {
+    if (sessionMeta?.deletable === false) {
+        const err = new Error("Deleting SQLite-backed sessions (such as Cursor or Kiro) is not supported to protect their database.");
+        err.statusCode = 400;
+        throw err;
+    }
     const filePath = sessionMeta?.filePath;
     if (typeof filePath !== "string" || !filePath) {
         const err = new Error("Missing session file path.");

@@ -3,6 +3,7 @@ import { open, readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { makeSessionKey } from "./state.mjs";
+import { EXTRA_PROVIDER_IDS, hydrateExtraEntry, indexAllExtraProviders } from "./providers/extra.mjs";
 
 const HEAD_BYTES = 256 * 1024;
 const TAIL_BYTES = 32 * 1024;
@@ -27,7 +28,7 @@ let countsState = {
 };
 
 function emptyCounts() {
-    return {
+    const out = {
         codex: 0,
         claude: 0,
         "copilot-cli": 0,
@@ -36,6 +37,8 @@ function emptyCounts() {
         "copilot-sdk": 0,
         "copilot-app": 0,
     };
+    for (const id of EXTRA_PROVIDER_IDS) out[id] = 0;
+    return out;
 }
 
 function setBounded(map, key, value, maxSize) {
@@ -474,7 +477,7 @@ function startBackgroundCounts(entries, snapshotId, imported = {}) {
         Object.values(imported || {}).map((r) => r?.targetSessionId).filter(Boolean)
     );
     for (const e of entries) {
-        if (e.kind === "codex" || e.kind === "claude") nonCopilotEntries.push(e);
+        if (e.kind !== "copilot") nonCopilotEntries.push(e);
         else copilotEntries.push(e);
     }
     countsState = { snapshotId, ready: false, scanning: true, error: null, counts: baseCounts, workspaces: [] };
@@ -566,12 +569,13 @@ async function getCatalog(force = false, requestedSnapshotId = 0, imported = {})
         return catalogCache;
     }
     const warnings = [];
-    const [codex, claude, copilot] = await Promise.all([
+    const [codex, claude, copilot, extra] = await Promise.all([
         indexCodex(warnings),
         indexClaude(warnings),
         indexCopilot(warnings),
+        indexAllExtraProviders(),
     ]);
-    const entries = [...codex, ...claude, ...copilot];
+    const entries = [...codex, ...claude, ...copilot, ...extra];
     entries.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.filePath.localeCompare(b.filePath));
 
     const snapshotId = ++snapshotSeq;
@@ -808,7 +812,8 @@ async function hydrateEntry(item) {
     try {
         if (item.kind === "codex") result = await hydrateCodex(item);
         else if (item.kind === "claude") result = await hydrateClaude(item);
-        else result = await hydrateCopilot(item);
+        else if (item.kind === "copilot") result = await hydrateCopilot(item);
+        else result = await hydrateExtraEntry(item);
     } catch {
         result = null;
     }
@@ -826,9 +831,8 @@ async function hydrateEntry(item) {
 
 function matchesSourceFast(entryKind, sourceFilter) {
     if (!sourceFilter || sourceFilter === "all") return true;
-    if (sourceFilter === "codex") return entryKind === "codex";
-    if (sourceFilter === "claude") return entryKind === "claude";
-    return entryKind === "copilot";
+    if (sourceFilter.startsWith("copilot-")) return entryKind === "copilot";
+    return entryKind === sourceFilter;
 }
 
 function matchesSessionFilters(session, { source = "all", cwd = "", q = "", hideCopilotApp = true, hideImported = false, imported = {}, importedTargetIds = null }) {

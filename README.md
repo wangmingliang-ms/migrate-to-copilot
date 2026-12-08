@@ -6,7 +6,7 @@ A GitHub Copilot Canvas plugin for browsing, filtering, previewing, migrating, a
 
 ## Features
 
-- **Unified multi-provider discovery**: Automatically scans `~/.codex/sessions/`, `~/.claude/projects/`, and `~/.copilot/session-state/`, skipping subagent rollouts and deduplicating rolled-over segments.
+- **Unified multi-provider discovery**: Automatically scans **Codex**, **Claude Code**, **Cursor**, **Gemini CLI**, **Google Antigravity**, **AWS Kiro CLI**, **CodeBuddy / WorkBuddy**, **OpenCode**, **Cline**, **Roo Code**, and **Copilot CLI / ACP / VS Code / SDK**, skipping subagent rollouts and deduplicating rolled-over segments. Extra provider filter pills appear automatically whenever local sessions are detected.
 - **Workspace & Git worktree grouping**: Resolves Git worktrees back to their canonical main repository so all worktrees of a project group and filter cleanly under one workspace (organized into **Projects**, **Other Folders**, and **Temporary & Chats**).
 - **Direct Open vs. External Import**:
   - **Copilot CLI / ACP / VS Code / SDK**: Click **Open in App** to open directly in GitHub Copilot App via `ghapp://sessions/<id>` — lossless and zero duplication.

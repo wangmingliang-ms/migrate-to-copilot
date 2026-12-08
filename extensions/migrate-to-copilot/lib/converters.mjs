@@ -1,6 +1,7 @@
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { convertExtraSession } from "./providers/extra.mjs";
 
 const DEFAULT_MAX_TOOL_OUTPUT = 4000;
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -555,7 +556,14 @@ function formatPreviewItem(ev) {
 async function runSourceStreamer(session, opts, counters, emit, signal) {
     if (session.source === "codex") return streamCodexRecords(session.filePath, opts, counters, emit, signal);
     if (session.source === "claude") return streamClaudeRecords(session.filePath, opts, counters, emit, signal);
-    return streamCopilotRecords(session.filePath, opts, counters, emit, signal);
+    if (typeof session.source === "string" && session.source.startsWith("copilot-")) {
+        return streamCopilotRecords(session.filePath, opts, counters, emit, signal);
+    }
+    const extra = await convertExtraSession(session, { signal });
+    if (extra) {
+        counters.skippedLines += extra.skippedLines || 0;
+        for (const ev of extra.rawEvents) emit(ev);
+    }
 }
 
 export async function convertSessionToImportEvents(session, options = {}) {

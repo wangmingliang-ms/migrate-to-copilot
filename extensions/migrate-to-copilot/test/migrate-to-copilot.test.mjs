@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,6 +10,7 @@ import { loadImportState, recordImport, isSafeSessionId } from "../lib/state.mjs
 import { convertSessionToImportEvents, previewSession } from "../lib/converters.mjs";
 import { startCanvasServer, deleteSessionFiles } from "../lib/server.mjs";
 import { renderUiHtml } from "../lib/ui.mjs";
+import { extraProviderAdapters } from "../lib/providers/extra.mjs";
 
 test("paginateEntries does not skip sessions when page fills mid-batch", async () => {
     const total = 56;
@@ -212,4 +214,120 @@ test("renderUiHtml produces syntactically valid inline JavaScript", () => {
     const m = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(m, "missing <script> block");
     new Function(m[1]);
+});
+
+test("extra provider adapters discover, hydrate, and convert Gemini, Antigravity, CodeBuddy, OpenCode, Cline, Cursor, and Kiro fixtures", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mtc-providers-"));
+    try {
+        // 1. Gemini CLI fixture
+        const gemChats = join(dir, "gemini", "hash1", "chats");
+        await mkdir(gemChats, { recursive: true });
+        await writeFile(join(gemChats, "session-1.json"), JSON.stringify({
+            sessionId: "gem-1",
+            startTime: "2026-12-01T10:00:00Z",
+            messages: [
+                { id: "u1", type: "user", content: "Explain event loop" },
+                { id: "a1", type: "gemini", content: "Checking docs", model: "gemini-2.5-pro", toolCalls: [{ id: "tc1", name: "read_file", args: { path: "a.js" }, result: "ok", status: "success" }] },
+            ],
+        }));
+        const gemItems = await extraProviderAdapters.indexGemini(join(dir, "gemini"));
+        assert.equal(gemItems.length, 1);
+        const gemMeta = await extraProviderAdapters.hydrateGemini(gemItems[0]);
+        assert.equal(gemMeta.model, "gemini-2.5-pro");
+        const gemConv = await convertSessionToImportEvents(gemMeta, { includeTools: true });
+        assert.equal(gemConv.events.length, 4);
+
+        // 2. Antigravity fixture
+        const agDir = join(dir, "ag", "ag-uuid-1");
+        await mkdir(agDir, { recursive: true });
+        await writeFile(join(agDir, "transcript_full.jsonl"), [
+            JSON.stringify({ role: "user", content: "Build API", cwd: "/proj/api" }),
+            JSON.stringify({ role: "assistant", content: "Done!", model: "gemini-3" }),
+        ].join("\n"));
+        const agItems = await extraProviderAdapters.indexAntigravity(join(dir, "ag"));
+        assert.equal(agItems.length, 1);
+        const agMeta = await extraProviderAdapters.hydrateAntigravity(agItems[0]);
+        assert.equal(agMeta.title, "Build API");
+        const agConv = await convertSessionToImportEvents(agMeta, { includeTools: true });
+        assert.equal(agConv.events.length, 2);
+
+        // 3. CodeBuddy fixture
+        const cbDir = join(dir, "cb", "proj-a");
+        await mkdir(cbDir, { recursive: true });
+        await writeFile(join(cbDir, "cb-1.jsonl"), [
+            JSON.stringify({ type: "user", cwd: "/proj/a", content: "Run tests" }),
+            JSON.stringify({ type: "function_call", call_id: "fc1", name: "Bash", arguments: "{\"cmd\":\"npm test\"}" }),
+            JSON.stringify({ type: "function_call_result", call_id: "fc1", output: "all pass" }),
+        ].join("\n"));
+        const cbItems = await extraProviderAdapters.indexCodeBuddy(join(dir, "cb"));
+        const cbMeta = await extraProviderAdapters.hydrateCodeBuddy(cbItems[0]);
+        const cbConv = await convertSessionToImportEvents(cbMeta, { includeTools: true });
+        assert.equal(cbConv.events.length, 4);
+
+        // 4. OpenCode fixture
+        const ocRoot = join(dir, "oc");
+        await mkdir(join(ocRoot, "session", "p1"), { recursive: true });
+        await mkdir(join(ocRoot, "message", "ses_1"), { recursive: true });
+        await mkdir(join(ocRoot, "part", "msg_1"), { recursive: true });
+        await mkdir(join(ocRoot, "part", "msg_2"), { recursive: true });
+        await writeFile(join(ocRoot, "session", "p1", "ses_1.json"), JSON.stringify({ id: "ses_1", title: "Fix CSS", directory: "/proj/web" }));
+        await writeFile(join(ocRoot, "message", "ses_1", "msg_1.json"), JSON.stringify({ id: "msg_1", role: "user" }));
+        await writeFile(join(ocRoot, "part", "msg_1", "prt_1.json"), JSON.stringify({ type: "text", text: "Fix button alignment" }));
+        await writeFile(join(ocRoot, "message", "ses_1", "msg_2.json"), JSON.stringify({ id: "msg_2", role: "assistant", modelID: "claude-sonnet-4" }));
+        await writeFile(join(ocRoot, "part", "msg_2", "prt_2.json"), JSON.stringify({ type: "text", text: "Fixed it." }));
+        const ocItems = await extraProviderAdapters.indexOpenCode(ocRoot);
+        const ocMeta = await extraProviderAdapters.hydrateOpenCode(ocItems[0]);
+        const ocConv = await convertSessionToImportEvents(ocMeta, { includeTools: true });
+        assert.equal(ocConv.events.length, 2);
+
+        // 5. Cline fixture
+        const clineTask = join(dir, "cline", "1700000001");
+        await mkdir(clineTask, { recursive: true });
+        await writeFile(join(clineTask, "api_conversation_history.json"), JSON.stringify([
+            { role: "user", content: [{ type: "text", text: "Add health endpoint" }] },
+            { role: "assistant", content: [{ type: "text", text: "Added /healthz" }] },
+        ]));
+        const clItems = await extraProviderAdapters.indexClineFamily("cline", "saoudrizwan.claude-dev", join(dir, "cline"));
+        const clMeta = await extraProviderAdapters.hydrateClineFamily(clItems[0], "cline", "Cline");
+        const clConv = await convertSessionToImportEvents(clMeta, { includeTools: true });
+        assert.equal(clConv.events.length, 2);
+
+        // 6 & 7. Cursor + Kiro SQLite fixtures (via built-in node:sqlite)
+        const { DatabaseSync } = await import("node:sqlite");
+        const cursorUser = join(dir, "Cursor", "User");
+        await mkdir(join(cursorUser, "globalStorage"), { recursive: true });
+        const curDb = new DatabaseSync(join(cursorUser, "globalStorage", "state.vscdb"));
+        curDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)");
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("composerData:comp-1", JSON.stringify({
+            composerId: "comp-1",
+            name: "Refactor router",
+            fullConversationHeadersOnly: [{ bubbleId: "b1", type: 1 }, { bubbleId: "b2", type: 2 }],
+        }));
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:comp-1:b1", JSON.stringify({ bubbleId: "b1", type: 1, text: "Split routes" }));
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:comp-1:b2", JSON.stringify({ bubbleId: "b2", type: 2, text: "Done splitting routes." }));
+        curDb.close();
+        const curItems = await extraProviderAdapters.indexCursor(cursorUser);
+        const curMeta = await extraProviderAdapters.hydrateCursor(curItems[0]);
+        assert.equal(curMeta.deletable, false);
+        const curConv = await convertSessionToImportEvents(curMeta, { includeTools: true });
+        assert.equal(curConv.events.length, 2);
+
+        const kiroDbPath = join(dir, "kiro.sqlite3");
+        const kiroDb = new DatabaseSync(kiroDbPath);
+        kiroDb.exec("CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT, created_at INTEGER, updated_at INTEGER)");
+        kiroDb.prepare("INSERT INTO conversations_v2 VALUES (?, ?, ?, ?, ?)").run("/proj/aws", "kiro-1", JSON.stringify({
+            latest_summary: "Deploy Lambda",
+            history: [
+                { user: { content: { Prompt: { prompt: "Deploy stack" } } }, assistant: { Response: { message_id: "km1", content: "Deployed!" } } },
+            ],
+        }), 1700000000000, 1700000001000);
+        kiroDb.close();
+        const kiroItems = await extraProviderAdapters.indexKiro(kiroDbPath);
+        const kiroMeta = await extraProviderAdapters.hydrateKiro(kiroItems[0]);
+        assert.equal(kiroMeta.deletable, false);
+        const kiroConv = await convertSessionToImportEvents(kiroMeta, { includeTools: true });
+        assert.equal(kiroConv.events.length, 2);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
 });
