@@ -154,18 +154,19 @@ export async function hydrate(item) {
         };
     }
     const raw = JSON.parse(await readFile(item.filePath, "utf8"));
-    const fallbackId = basename(item.filePath, ".json");
-    const sessionId = isSafePathSegment(raw.id) ? raw.id : fallbackId;
-    const updatedAtMs = raw.time?.updated || item.mtimeMs;
-    const createdAt = raw.time?.created ? new Date(raw.time.created).toISOString() : new Date(updatedAtMs).toISOString();
+    const header = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    // Use the indexed filename as the authoritative sessionId so a conflicting header id cannot redirect message lookups.
+    const sessionId = item.id || basename(item.filePath, ".json");
+    const updatedAtMs = header.time?.updated || item.mtimeMs;
+    const createdAt = header.time?.created ? new Date(header.time.created).toISOString() : new Date(updatedAtMs).toISOString();
     return {
         key: makeSessionKey(id, sessionId),
         source: id,
         sourceLabel: label,
         clientName: id,
         sessionId,
-        title: cleanText(raw.title || sessionId, sessionId),
-        cwd: raw.directory || "",
+        title: cleanText(header.title || sessionId, sessionId),
+        cwd: typeof header.directory === "string" ? header.directory : "",
         repository: "",
         branch: "",
         model: "",
@@ -181,6 +182,7 @@ export async function hydrate(item) {
 }
 
 function emitOpenCodeMessage(msgId, msg, parts, emit) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
     if (msg.role === "user") {
         const texts = parts.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text);
         const joined = texts.join("\n").trim();
@@ -227,7 +229,7 @@ function emitOpenCodeMessage(msgId, msg, parts, emit) {
     }
 }
 
-export async function streamEvents(session, _options, _counters, emit, signal) {
+export async function streamEvents(session, _options, counters, emit, signal) {
     if (session.isSqlite || (session.filePath && session.filePath.endsWith(".db"))) {
         const db = await openReadOnlySqlite(session.filePath);
         if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
@@ -237,10 +239,18 @@ export async function streamEvents(session, _options, _counters, emit, signal) {
             for (const mr of msgRows) {
                 if (signal?.aborted) break;
                 let msg;
-                try { msg = JSON.parse(mr.data); } catch { continue; }
-                const parts = partStmt.all(mr.id).map((pr) => {
-                    try { return JSON.parse(pr.data); } catch { return null; }
-                }).filter(Boolean);
+                try { msg = JSON.parse(mr.data); } catch { if (counters) counters.skippedLines += 1; continue; }
+                if (!msg || typeof msg !== "object" || Array.isArray(msg)) { if (counters) counters.skippedLines += 1; continue; }
+                const parts = [];
+                for (const pr of partStmt.all(mr.id)) {
+                    try {
+                        const parsed = JSON.parse(pr.data);
+                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) parts.push(parsed);
+                        else if (counters) counters.skippedLines += 1;
+                    } catch {
+                        if (counters) counters.skippedLines += 1;
+                    }
+                }
                 emitOpenCodeMessage(mr.id, msg, parts, emit);
             }
         } finally {
@@ -272,29 +282,35 @@ export async function streamEvents(session, _options, _counters, emit, signal) {
         try {
             msg = JSON.parse(await readFile(msgFileOk.realPath, "utf8"));
         } catch {
+            if (counters) counters.skippedLines += 1;
             continue;
         }
-        const fallbackMsgId = basename(mf, ".json");
-        const msgId = isSafePathSegment(msg.id) ? msg.id : fallbackMsgId;
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+            if (counters) counters.skippedLines += 1;
+            continue;
+        }
+        // Authoritative message ID comes from the filename; skip conflicting IDs to prevent cross-message part reads.
+        const msgId = basename(mf, ".json");
+        if (!isSafePathSegment(msgId) || (typeof msg.id === "string" && msg.id && msg.id !== msgId)) continue;
         const parts = [];
-        if (isSafePathSegment(msgId)) {
-            const partDirOk = await resolveConfinedPath(join(storageRoot, "part", msgId), realRoots, { kind: "dir" });
-            if (partDirOk) {
-                let pEntries = [];
+        const partDirOk = await resolveConfinedPath(join(storageRoot, "part", msgId), realRoots, { kind: "dir" });
+        if (partDirOk) {
+            let pEntries = [];
+            try {
+                pEntries = await readdir(partDirOk.realPath, { withFileTypes: true });
+            } catch {
+                pEntries = [];
+            }
+            const pFiles = pEntries.filter((f) => f.isFile() && !f.isSymbolicLink() && f.name.endsWith(".json")).map((f) => f.name).sort();
+            for (const pf of pFiles) {
+                const partFileOk = await resolveConfinedPath(join(partDirOk.realPath, pf), realRoots, { kind: "file" });
+                if (!partFileOk) continue;
                 try {
-                    pEntries = await readdir(partDirOk.realPath, { withFileTypes: true });
+                    const parsed = JSON.parse(await readFile(partFileOk.realPath, "utf8"));
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) parts.push(parsed);
+                    else if (counters) counters.skippedLines += 1;
                 } catch {
-                    pEntries = [];
-                }
-                const pFiles = pEntries.filter((f) => f.isFile() && !f.isSymbolicLink() && f.name.endsWith(".json")).map((f) => f.name).sort();
-                for (const pf of pFiles) {
-                    const partFileOk = await resolveConfinedPath(join(partDirOk.realPath, pf), realRoots, { kind: "file" });
-                    if (!partFileOk) continue;
-                    try {
-                        parts.push(JSON.parse(await readFile(partFileOk.realPath, "utf8")));
-                    } catch {
-                        // skip
-                    }
+                    if (counters) counters.skippedLines += 1;
                 }
             }
         }

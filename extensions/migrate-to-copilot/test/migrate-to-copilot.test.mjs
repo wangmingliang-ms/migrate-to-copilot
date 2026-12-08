@@ -500,6 +500,50 @@ test("resolveCanonicalWorkspace ignores UNC gitdir pointers without probing netw
     }
 });
 
+test("Codex long overlap (>64 stable-ID events) deduplicates cleanly and skips malformed Cursor/OpenCode records", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dir = mkdtempSync(join(tmpdir(), "mtc-long-overlap-"));
+    try {
+        // 65 overlapping stable-ID messages in seg1 + seg2, plus 1 new message in seg2 => 66 total
+        const seg1 = join(dir, "rollout-a.jsonl");
+        const seg2 = join(dir, "rollout-b.jsonl");
+        const sharedLines = Array.from({ length: 65 }, (_, i) => JSON.stringify({
+            type: "response_item",
+            payload: { id: `m-${i}`, type: "message", role: i % 2 === 0 ? "user" : "assistant", content: [{ type: i % 2 === 0 ? "input_text" : "output_text", text: `msg-${i}` }] },
+        }));
+        writeFileSync(seg1, sharedLines.join("\n") + "\n");
+        writeFileSync(seg2, [
+            ...sharedLines,
+            JSON.stringify({ type: "response_item", payload: { id: "m-65", type: "message", role: "assistant", content: [{ type: "output_text", text: "msg-65" }] } }),
+        ].join("\n") + "\n");
+
+        const conv = await convertSessionToImportEvents({ source: "codex", filePath: seg2, rolloutPaths: [seg1, seg2] });
+        assert.equal(conv.events.length, 66);
+
+        // Cursor with one corrupt bubble JSON still converts valid bubbles and reports skippedLines
+        const cursorUser = join(dir, "Cursor", "User");
+        mkdirSync(join(cursorUser, "globalStorage"), { recursive: true });
+        const curDb = new DatabaseSync(join(cursorUser, "globalStorage", "state.vscdb"));
+        curDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)");
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("composerData:c-bad", JSON.stringify({
+            composerId: "c-bad",
+            name: "Partial corrupt",
+            fullConversationHeadersOnly: [{ bubbleId: "b1" }, { bubbleId: "b-bad" }, { bubbleId: "b2" }],
+        }));
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:c-bad:b1", JSON.stringify({ bubbleId: "b1", type: 1, text: "Hello" }));
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:c-bad:b-bad", "{not-json");
+        curDb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run("bubbleId:c-bad:b2", JSON.stringify({ bubbleId: "b2", type: 2, text: "World" }));
+        curDb.close();
+        const curItems = await cursor.index({ cursorUserDir: cursorUser });
+        const curMeta = await cursor.hydrate(curItems[0]);
+        const curConv = await convertSessionToImportEvents(curMeta);
+        assert.equal(curConv.events.length, 2);
+        assert.equal(curConv.skippedLines, 1);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("renderUiHtml includes accessible modal dialogs, session checkbox labels, and opt-in multi-select mode", () => {
     const html = renderUiHtml("test-token-123");
     assert.ok(html.includes('aria-label="Select session: '));

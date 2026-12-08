@@ -68,8 +68,8 @@ export async function resolveRealRoots(roots) {
     return out;
 }
 
-function isStrictlyUnderRoot(realTarget, realRoot) {
-    const rel = relative(normalizeFsKey(realRoot), normalizeFsKey(realTarget));
+function isStrictlyUnderRoot(normTarget, normRoot) {
+    const rel = relative(normRoot, normTarget);
     return Boolean(rel && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel));
 }
 
@@ -85,8 +85,9 @@ export async function resolveConfinedPath(targetPath, realRoots, { kind = "file"
         if (kind === "file" && !st.isFile()) return null;
         if (kind === "dir" && !st.isDirectory()) return null;
         const realTarget = await realpath(targetPath);
-        for (const { realRoot } of realRoots) {
-            if (isStrictlyUnderRoot(realTarget, realRoot)) {
+        const normTarget = normalizeFsKey(realTarget);
+        for (const { normRoot } of realRoots) {
+            if (isStrictlyUnderRoot(normTarget, normRoot)) {
                 return { realPath: realTarget, st };
             }
         }

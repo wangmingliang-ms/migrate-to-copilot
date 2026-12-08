@@ -95,22 +95,42 @@ export async function hydrate(item) {
     };
 }
 
-export async function streamEvents(session, _options, _counters, emit, signal) {
+export async function streamEvents(session, _options, counters, emit, signal) {
     const db = await openReadOnlySqlite(session.filePath);
     if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
     try {
         const headerRow = db.prepare("SELECT value FROM cursorDiskKV WHERE key = ?").get(`composerData:${session.sessionId}`);
         if (!headerRow) return;
-        const composer = JSON.parse(headerRow.value);
+        let composer;
+        try {
+            composer = JSON.parse(headerRow.value);
+        } catch {
+            if (counters) counters.skippedLines += 1;
+            return;
+        }
+        if (!composer || typeof composer !== "object" || Array.isArray(composer)) return;
         const headers = Array.isArray(composer.fullConversationHeadersOnly) ? composer.fullConversationHeadersOnly : [];
         const getBubble = db.prepare("SELECT value FROM cursorDiskKV WHERE key = ?");
 
-        const bubbles = headers.length
-            ? headers.map((h) => {
+        const bubbles = [];
+        if (headers.length) {
+            for (const h of headers) {
+                if (!h || typeof h !== "object" || !h.bubbleId) continue;
                 const row = getBubble.get(`bubbleId:${session.sessionId}:${h.bubbleId}`);
-                return row ? JSON.parse(row.value) : null;
-            }).filter(Boolean)
-            : (Array.isArray(composer.conversation) ? composer.conversation : []);
+                if (!row) continue;
+                try {
+                    const parsed = JSON.parse(row.value);
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) bubbles.push(parsed);
+                    else if (counters) counters.skippedLines += 1;
+                } catch {
+                    if (counters) counters.skippedLines += 1;
+                }
+            }
+        } else if (Array.isArray(composer.conversation)) {
+            for (const b of composer.conversation) {
+                if (b && typeof b === "object" && !Array.isArray(b)) bubbles.push(b);
+            }
+        }
 
         for (const b of bubbles) {
             if (signal?.aborted) break;

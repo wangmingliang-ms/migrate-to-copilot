@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { makeSessionKey } from "./state.mjs";
@@ -7,7 +7,7 @@ import {
     getAllSessionRoots,
     hydrateProviderEntry,
     indexAllProviders,
-    readCopilotLightMeta as readCopilotLightMetaProvider,
+    readCopilotLightMeta,
 } from "./providers/index.mjs";
 import {
     isNetworkPath,
@@ -49,6 +49,7 @@ function createCountsState(snapshotId) {
         counts: emptyCounts(),
         workspaces: [],
         liveSourceKeys: null,
+        copilotSdkIds: new Set(),
         codexRolloutsByKey: new Map(),
     };
 }
@@ -121,6 +122,18 @@ function verifyRepoRemoteMatches(repoDir, repository) {
     }
 }
 
+function isSafeLocalExistingPath(p) {
+    if (!p || isNetworkPath(p)) return false;
+    try {
+        const st = lstatSync(p);
+        if (st.isSymbolicLink()) return false;
+        const real = realpathSync(p);
+        return !isNetworkPath(real);
+    } catch {
+        return false;
+    }
+}
+
 export function resolveCanonicalWorkspace(cwd, repository = "") {
     const cleanCwd = stripTrailingSlashesKeepRoot(stripWindowsExtendedPrefix(cwd || ""));
     const cacheKey = `${normalizeWorkspaceKey(cleanCwd)}|${(repository || "").toLowerCase()}`;
@@ -131,13 +144,13 @@ export function resolveCanonicalWorkspace(cwd, repository = "") {
     let isGitRepo = Boolean(repository);
     let resolvedOnDisk = false;
 
-    // Never probe transcript-provided or derived UNC/network paths on disk during automatic discovery (prevents unintended SMB auth).
-    if (cleanCwd && !isNetworkPath(cleanCwd) && existsSync(cleanCwd)) {
+    // Never probe transcript-provided, symlinked, or derived UNC/network paths on disk during automatic discovery.
+    if (isSafeLocalExistingPath(cleanCwd)) {
         resolvedOnDisk = true;
         let dir = cleanCwd;
         while (true) {
             const dotGit = join(dir, ".git");
-            if (existsSync(dotGit)) {
+            if (isSafeLocalExistingPath(dotGit)) {
                 isGitRepo = true;
                 try {
                     const st = statSync(dotGit);
@@ -146,11 +159,10 @@ export function resolveCanonicalWorkspace(cwd, repository = "") {
                         const m = content.match(/^gitdir:\s*(.+)$/m);
                         if (m) {
                             const absGitDir = resolve(dir, m[1].trim());
-                            if (!isNetworkPath(absGitDir)) {
-                                // Prefer Git's official commondir metadata to locate the main repo's .git directory.
+                            if (isSafeLocalExistingPath(absGitDir)) {
                                 const commonDirFile = join(absGitDir, "commondir");
                                 let resolvedFromCommon = false;
-                                if (existsSync(commonDirFile)) {
+                                if (isSafeLocalExistingPath(commonDirFile)) {
                                     try {
                                         const relCommon = readFileSync(commonDirFile, "utf8").trim();
                                         const absCommonGit = resolve(absGitDir, relCommon);
@@ -249,10 +261,6 @@ export async function assertSessionPathsInAllowedRoots(session) {
     };
 }
 
-async function readCopilotLightMeta(item) {
-    return readCopilotLightMetaProvider(item, resolveCanonicalWorkspace);
-}
-
 const CATEGORY_ORDER = { project: 0, other: 1, temp: 2 };
 
 function buildWorkspaceList(wsMap) {
@@ -293,7 +301,7 @@ async function readNonCopilotCountMeta(entry) {
             key: full.key,
             source: full.source,
             filePath: full.filePath,
-            createdAtMs: full.createdAtMs || Date.parse(full.createdAt) || entry.mtimeMs,
+            segmentStartMs: full.segmentStartMs || Date.parse(full.createdAt) || entry.mtimeMs,
             mtimeMs: entry.mtimeMs,
             workspaceKey: full.workspaceKey,
             workspacePath: full.workspacePath,
@@ -315,7 +323,36 @@ function isDeletedSince(entry, startGen) {
 }
 
 function compareCodexRollouts(a, b) {
-    return (a.createdAtMs - b.createdAtMs) || (a.mtimeMs - b.mtimeMs) || a.filePath.localeCompare(b.filePath);
+    return (a.segmentStartMs - b.segmentStartMs) || a.filePath.localeCompare(b.filePath) || (a.mtimeMs - b.mtimeMs);
+}
+
+function computeEffectiveCounts(cs, imported = {}) {
+    const counts = { ...cs.counts };
+    if (cs.ready && cs.copilotSdkIds?.size && cs.liveSourceKeys) {
+        // Dynamically apply current imported-target suppression so counts stay coherent with pagination across import updates.
+        let suppressed = 0;
+        const countedTargets = new Set();
+        for (const [srcKey, rec] of Object.entries(imported || {})) {
+            const tid = rec?.targetSessionId;
+            if (tid && !countedTargets.has(tid) && cs.liveSourceKeys.has(srcKey) && cs.copilotSdkIds.has(tid)) {
+                countedTargets.add(tid);
+                suppressed += 1;
+            }
+        }
+        counts["copilot-sdk"] = Math.max(0, cs.copilotSdkIds.size - suppressed);
+    }
+    return counts;
+}
+
+function snapshotCountsMeta(snap, imported = {}) {
+    const cs = snap.countsState;
+    return {
+        snapshotId: snap.snapshotId,
+        sourceCounts: computeEffectiveCounts(cs, imported),
+        workspaces: cs.workspaces,
+        countsReady: cs.ready,
+        countsError: cs.error,
+    };
 }
 
 function startBackgroundCounts(snap, imported = {}) {
@@ -329,6 +366,7 @@ function startBackgroundCounts(snap, imported = {}) {
         const tally = emptyCounts();
         const wsMap = new Map();
         const codexRollouts = new Map();
+        const copilotSdkIds = new Set();
         const addWs = (ws, mtimeMs = 0) => {
             if (!ws?.workspaceKey) return;
             const existing = wsMap.get(ws.workspaceKey);
@@ -347,10 +385,9 @@ function startBackgroundCounts(snap, imported = {}) {
             }
         };
 
-        const entriesSnapshot = snap.entries;
         const nonCopilotEntries = [];
         const copilotEntries = [];
-        for (const e of entriesSnapshot) {
+        for (const e of snap.entries) {
             if (!e || isDeletedSince(e, startDeleteGen)) continue;
             if (e.kind !== "copilot") nonCopilotEntries.push(e);
             else copilotEntries.push(e);
@@ -366,7 +403,7 @@ function startBackgroundCounts(snap, imported = {}) {
                 if (!s || isDeletedSince(chunk[j], startDeleteGen)) continue;
                 if (s.source === "codex" && s.filePath) {
                     const list = codexRollouts.get(s.key) || [];
-                    list.push({ filePath: s.filePath, createdAtMs: s.createdAtMs || s.mtimeMs || 0, mtimeMs: s.mtimeMs || 0 });
+                    list.push({ filePath: s.filePath, segmentStartMs: s.segmentStartMs || s.mtimeMs || 0, mtimeMs: s.mtimeMs || 0 });
                     codexRollouts.set(s.key, list);
                 }
                 if (seenKeys.has(s.key)) continue;
@@ -391,14 +428,12 @@ function startBackgroundCounts(snap, imported = {}) {
             }
         }
 
-        // First read Copilot light metadata so liveSourceKeys covers BOTH non-Copilot and Copilot sessions
-        // before deciding which imported copilot-sdk targets to suppress.
         const copilotRecords = [];
         const allLiveKeys = new Set(seenKeys);
         for (let i = 0; i < copilotEntries.length; i += BATCH) {
             if (!snapshots.has(snap.snapshotId)) return;
             const chunk = copilotEntries.slice(i, i + BATCH).filter((e) => !isDeletedSince(e, startDeleteGen));
-            const infos = await Promise.all(chunk.map(async (e) => ({ e, info: await readCopilotLightMeta(e) })));
+            const infos = await Promise.all(chunk.map(async (e) => ({ e, info: await readCopilotLightMeta(e, resolveCanonicalWorkspace) })));
             for (const rec of infos) {
                 if (isDeletedSince(rec.e, startDeleteGen)) continue;
                 const sessionId = rec.info.meta.id || rec.e.id;
@@ -408,17 +443,21 @@ function startBackgroundCounts(snap, imported = {}) {
             }
         }
 
-        const activeImportedTargetIds = new Set();
-        for (const [srcKey, rec] of Object.entries(imported || {})) {
-            if (rec?.targetSessionId && allLiveKeys.has(srcKey)) {
-                activeImportedTargetIds.add(rec.targetSessionId);
+        // If a deletion occurred while scanning, discard stale tallies and restart cleanly on the updated tombstoned snap.entries.
+        if (deleteGeneration !== startDeleteGen) {
+            cs.scanning = false;
+            if (snapshots.has(snap.snapshotId)) {
+                startBackgroundCounts(snap, imported);
             }
+            return;
         }
 
         for (const { info, sessionId, key } of copilotRecords) {
             if (seenKeys.has(key)) continue;
-            if (info.source === "copilot-sdk" && activeImportedTargetIds.has(sessionId)) continue;
             seenKeys.add(key);
+            if (info.source === "copilot-sdk") {
+                copilotSdkIds.add(sessionId);
+            }
             tally[info.source] = (tally[info.source] || 0) + 1;
             addWs(info.ws, info.updatedAtMs);
         }
@@ -427,6 +466,7 @@ function startBackgroundCounts(snap, imported = {}) {
             cs.counts = { ...tally };
             cs.workspaces = buildWorkspaceList(wsMap);
             cs.liveSourceKeys = allLiveKeys;
+            cs.copilotSdkIds = copilotSdkIds;
             cs.codexRolloutsByKey = codexRolloutsByKey;
             cs.ready = true;
             cs.scanning = false;
@@ -491,47 +531,21 @@ async function getCatalog(force = false, requestedSnapshotId = 0, imported = {})
     }
 }
 
-export function invalidateCatalog() {
-    snapshots.clear();
-    activeSnapshotId = 0;
-}
-
 export async function getSourceCounts(requestedSnapshotId = 0, force = false, imported = {}) {
-    if (!force && requestedSnapshotId > 0) {
-        const snap = snapshots.get(requestedSnapshotId);
-        if (snap) {
-            const cs = snap.countsState;
-            return {
-                snapshotId: snap.snapshotId,
-                counts: { ...cs.counts },
-                workspaces: cs.workspaces,
-                countsReady: cs.ready,
-                countsError: cs.error,
-                superseded: snap.snapshotId !== activeSnapshotId,
-            };
-        }
-        const activeSnap = activeSnapshotId ? snapshots.get(activeSnapshotId) : null;
-        if (activeSnap) {
-            const cs = activeSnap.countsState;
-            return {
-                snapshotId: activeSnap.snapshotId,
-                counts: { ...cs.counts },
-                workspaces: cs.workspaces,
-                countsReady: cs.ready,
-                countsError: cs.error,
-                superseded: true,
-            };
-        }
-    }
-    const snap = await getCatalog(force, 0, imported);
-    const cs = snap.countsState;
+    const requestedSnap = !force && requestedSnapshotId > 0 ? snapshots.get(requestedSnapshotId) : null;
+    const evicted = Boolean(!force && requestedSnapshotId > 0 && !requestedSnap);
+    const snap = requestedSnap
+        || (!force && activeSnapshotId ? snapshots.get(activeSnapshotId) : null)
+        || await getCatalog(force, 0, imported);
+    const meta = snapshotCountsMeta(snap, imported);
     return {
-        snapshotId: snap.snapshotId,
-        counts: { ...cs.counts },
-        workspaces: cs.workspaces,
-        countsReady: cs.ready,
-        countsError: cs.error,
-        superseded: Boolean(requestedSnapshotId > 0 && snap.snapshotId !== requestedSnapshotId),
+        snapshotId: meta.snapshotId,
+        counts: meta.sourceCounts,
+        workspaces: meta.workspaces,
+        countsReady: meta.countsReady,
+        countsError: meta.countsError,
+        evicted,
+        superseded: Boolean(requestedSnapshotId > 0 && (evicted || snap.snapshotId !== activeSnapshotId)),
     };
 }
 
@@ -658,17 +672,12 @@ export async function getSessionPage({
 } = {}) {
     if (cursor > 0 && !force && snapshotId > 0 && !snapshots.has(snapshotId)) {
         const fresh = await getCatalog(false, 0, imported);
-        const fcs = fresh.countsState;
         return {
             snapshotExpired: true,
             sessions: [],
             nextCursor: 0,
             hasMore: false,
-            snapshotId: fresh.snapshotId,
-            sourceCounts: { ...fcs.counts },
-            workspaces: fcs.workspaces,
-            countsReady: fcs.ready,
-            countsError: fcs.error,
+            ...snapshotCountsMeta(fresh, imported),
             warnings: fresh.warnings,
         };
     }
@@ -701,11 +710,7 @@ export async function getSessionPage({
     return {
         ...page,
         sessions: enrichedSessions,
-        snapshotId: snap.snapshotId,
-        sourceCounts: { ...cs.counts },
-        workspaces: cs.workspaces,
-        countsReady: cs.ready,
-        countsError: cs.error,
+        ...snapshotCountsMeta(snap, imported),
         warnings: snap.warnings,
     };
 }
@@ -723,11 +728,19 @@ export function removeDeletedFromCatalog({ key, source, deletedPaths = [], parti
         return false;
     };
     // Preserve snapshot array index positions using null tombstones across ALL snapshots (including active)
-    // so page 1 and continuation cursors always share the exact same coordinate system.
+    // and only decrement counts/live keys on snapshots that actually contained a matching entry.
     for (const snap of snapshots.values()) {
+        let matchedInSnap = false;
         if (Array.isArray(snap.entries)) {
-            snap.entries = snap.entries.map((e) => (matchesDeleted(e) ? null : e));
+            snap.entries = snap.entries.map((e) => {
+                if (matchesDeleted(e)) {
+                    matchedInSnap = true;
+                    return null;
+                }
+                return e;
+            });
         }
+        if (!matchedInSnap) continue;
         const cs = snap.countsState;
         if (cs.codexRolloutsByKey && key) {
             if (partial) {
@@ -740,6 +753,10 @@ export function removeDeletedFromCatalog({ key, source, deletedPaths = [], parti
         }
         if (!partial && cs.liveSourceKeys && key) {
             cs.liveSourceKeys.delete(key);
+        }
+        if (!partial && source === "copilot-sdk" && key) {
+            const sid = key.slice(key.indexOf(":") + 1);
+            cs.copilotSdkIds?.delete(sid);
         }
         if (!partial && source && cs.counts && cs.counts[source] > 0) {
             cs.counts = { ...cs.counts, [source]: cs.counts[source] - 1 };
@@ -754,7 +771,7 @@ export function removeDeletedFromCatalog({ key, source, deletedPaths = [], parti
     }
 }
 
-export async function findRolloutPathsForSession(session, imported = {}) {
+async function findRolloutPathsForSession(session, imported = {}) {
     if (!session || session.source !== "codex") {
         return session?.filePath ? [session.filePath] : [];
     }
@@ -763,6 +780,10 @@ export async function findRolloutPathsForSession(session, imported = {}) {
     if (Array.isArray(cached) && cached.length > 0) {
         return [...cached];
     }
+    // When the background scan has completed and no multi-segment rollouts exist for this key, skip O(N) rescan.
+    if (snap.countsState.ready) {
+        return session.filePath ? [session.filePath] : [];
+    }
     const matched = [];
     const seen = new Set();
     for (const entry of snap.entries) {
@@ -770,11 +791,11 @@ export async function findRolloutPathsForSession(session, imported = {}) {
         const s = await readNonCopilotCountMeta(entry);
         if (s && s.key === session.key && s.filePath && !seen.has(s.filePath)) {
             seen.add(s.filePath);
-            matched.push({ filePath: s.filePath, createdAtMs: s.createdAtMs || entry.mtimeMs || 0, mtimeMs: entry.mtimeMs || 0 });
+            matched.push({ filePath: s.filePath, segmentStartMs: s.segmentStartMs || entry.mtimeMs || 0, mtimeMs: entry.mtimeMs || 0 });
         }
     }
     if (session.filePath && !seen.has(session.filePath)) {
-        matched.push({ filePath: session.filePath, createdAtMs: session.createdAtMs || Date.parse(session.createdAt) || session.updatedAtMs || 0, mtimeMs: session.updatedAtMs || 0 });
+        matched.push({ filePath: session.filePath, segmentStartMs: session.segmentStartMs || Date.parse(session.createdAt) || session.updatedAtMs || 0, mtimeMs: session.updatedAtMs || 0 });
     }
     matched.sort(compareCodexRollouts);
     return matched.map((m) => m.filePath);
@@ -846,7 +867,7 @@ export async function listSessionsForAction({ source = "all", limit = 50, curren
     return {
         sessions: page.sessions,
         hasMore: page.hasMore,
-        sourceCounts: { ...cs.counts },
+        sourceCounts: computeEffectiveCounts(cs, imported),
         countsReady: cs.ready,
     };
 }

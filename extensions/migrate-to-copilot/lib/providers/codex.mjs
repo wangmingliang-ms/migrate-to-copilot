@@ -23,7 +23,6 @@ export const sources = ["codex"];
 export const label = "Codex";
 
 const CODEX_WRAPPER_RE = /^\s*(#\s*AGENTS\.md instructions|<environment_context>|<INSTRUCTIONS>|<permissions instructions>)/i;
-const MAX_OVERLAP_WINDOW = 64;
 
 export function getRoots() {
     const root = resolve(homedir(), ".codex", "sessions");
@@ -58,10 +57,12 @@ export async function hydrate(item) {
     let cwd = "";
     let model = "";
     let createdAt = "";
+    let segmentFirstTs = "";
     let title = "";
     let branch = "";
 
     for (const rec of records) {
+        if (!segmentFirstTs && typeof rec.timestamp === "string") segmentFirstTs = rec.timestamp;
         if (!createdAt && typeof rec.timestamp === "string") createdAt = rec.timestamp;
         const payload = rec.payload && typeof rec.payload === "object" ? rec.payload : {};
         if (rec.type === "session_meta") {
@@ -91,7 +92,8 @@ export async function hydrate(item) {
     }
 
     const createdAtIso = createdAt || new Date(item.mtimeMs).toISOString();
-    const createdAtMs = Date.parse(createdAtIso) || item.mtimeMs;
+    // Preserve segment-specific first-record timestamp separately so rollouts that repeat session_meta.timestamp still order chronologically.
+    const segmentStartMs = (segmentFirstTs && Date.parse(segmentFirstTs)) || Date.parse(createdAtIso) || item.mtimeMs;
     return {
         key: makeSessionKey(id, sessionId),
         source: id,
@@ -106,7 +108,7 @@ export async function hydrate(item) {
         filePath: item.filePath,
         fileSize: item.size,
         createdAt: createdAtIso,
-        createdAtMs,
+        segmentStartMs,
         updatedAt: new Date(item.mtimeMs).toISOString(),
         updatedAtMs: item.mtimeMs,
     };
@@ -242,28 +244,13 @@ function stableOverlapKey(ev) {
     return "";
 }
 
-function findBoundaryOverlap(prevWindow, nextPrefix) {
-    const maxOverlap = Math.min(prevWindow.length, nextPrefix.length);
-    for (let k = maxOverlap; k >= 1; k -= 1) {
-        let match = true;
-        for (let i = 0; i < k; i += 1) {
-            const a = prevWindow[prevWindow.length - k + i];
-            const b = nextPrefix[i];
-            if (!a || !b || a !== b) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return k;
-    }
-    return 0;
-}
-
 function stripInternalFields(ev) {
     if (!("_stableId" in ev)) return ev;
     const { _stableId, ...rest } = ev;
     return rest;
 }
+
+const MAX_SEEN_STABLE_KEYS = 10_000;
 
 export async function streamEvents(session, options, counters, emit, signal) {
     const paths = Array.isArray(session.rolloutPaths) && session.rolloutPaths.length > 0
@@ -273,51 +260,34 @@ export async function streamEvents(session, options, counters, emit, signal) {
         return streamSingleCodexFile(paths[0], options, counters, (ev) => emit(stripInternalFields(ev)), signal);
     }
 
-    // Bounded sliding tail window for boundary overlap detection so multi-segment preview stays O(MAX_OVERLAP_WINDOW) memory.
-    const tailWindow = [];
-    const pushTail = (key) => {
-        tailWindow.push(key);
-        if (tailWindow.length > MAX_OVERLAP_WINDOW) tailWindow.shift();
+    // Track stable event identities emitted in earlier segments (bounded FIFO set) so even long (>64)
+    // repeated prefixes with stable IDs are skipped without duplicating history, while ambiguous
+    // events without stable IDs (stableOverlapKey === "") are always preserved.
+    const emittedStableKeys = new Set();
+    const recordStableKey = (key) => {
+        if (!key) return;
+        emittedStableKeys.add(key);
+        if (emittedStableKeys.size > MAX_SEEN_STABLE_KEYS) {
+            const oldest = emittedStableKeys.values().next().value;
+            emittedStableKeys.delete(oldest);
+        }
     };
 
     for (let segIdx = 0; segIdx < paths.length; segIdx += 1) {
         if (signal?.aborted) break;
         const segPath = paths[segIdx];
-        if (segIdx === 0) {
-            await streamSingleCodexFile(segPath, options, counters, (ev) => {
-                pushTail(stableOverlapKey(ev));
-                emit(stripInternalFields(ev));
-            }, signal);
-            continue;
-        }
-
-        // Buffer only the first MAX_OVERLAP_WINDOW events of the next segment to resolve boundary overlap, then stream the rest.
-        const headBuf = [];
-        const headKeys = [];
-        let flushed = false;
-        const flushHead = () => {
-            if (flushed) return;
-            flushed = true;
-            const overlap = findBoundaryOverlap(tailWindow, headKeys);
-            for (let i = overlap; i < headBuf.length; i += 1) {
-                pushTail(headKeys[i]);
-                emit(stripInternalFields(headBuf[i]));
-            }
-            headBuf.length = 0;
-            headKeys.length = 0;
-        };
-
+        const segKeys = [];
+        // Only skip leading contiguous prefix events whose stable key was already emitted in an earlier segment.
+        let inLeadingOverlap = segIdx > 0;
         await streamSingleCodexFile(segPath, options, counters, (ev) => {
             const key = stableOverlapKey(ev);
-            if (!flushed) {
-                headBuf.push(ev);
-                headKeys.push(key);
-                if (headBuf.length >= MAX_OVERLAP_WINDOW) flushHead();
-            } else {
-                pushTail(key);
-                emit(stripInternalFields(ev));
+            if (inLeadingOverlap) {
+                if (key && emittedStableKeys.has(key)) return;
+                inLeadingOverlap = false;
             }
+            if (key) segKeys.push(key);
+            emit(stripInternalFields(ev));
         }, signal);
-        flushHead();
+        for (const k of segKeys) recordStableKey(k);
     }
 }

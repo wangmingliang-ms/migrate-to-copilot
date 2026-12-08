@@ -705,20 +705,15 @@ function scheduleCountsPoll() {
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       // Discard stale poll responses if a newer poll or catalog reload occurred while awaiting.
-      if (pollSeq !== countsPollSeq || (requestedSnapshotId && state.snapshotId && state.snapshotId !== requestedSnapshotId)) return;
+      if (pollSeq !== countsPollSeq || (requestedSnapshotId && state.snapshotId !== requestedSnapshotId)) return;
       state.countsPollFailures = 0;
       if (data.superseded) {
         if (!state.bulkBusy && !state.loading && !state.loadingMore && state.sessions.length <= PAGE_SIZE) {
           loadSessions({ force: false, append: false });
           return;
         }
-        // Keep counts up to date without mutating state.snapshotId; continue polling until ready.
-        if (data.counts) state.sourceCounts = data.counts;
-        if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
-        state.countsReady = Boolean(data.countsReady);
-        renderPills();
-        if (!state.countsReady) scheduleCountsPoll();
-        return;
+        // If our snapshot was evicted from the server, do not mix the replacement snapshot's counts into this old list.
+        if (data.evicted) return;
       }
       if (data.counts) state.sourceCounts = data.counts;
       if (Array.isArray(data.workspaces)) { state.workspaces = data.workspaces; renderWorkspaceOptions(); }
@@ -1128,6 +1123,7 @@ async function openInCopilotApp(deepLink) {
 }
 
 const openModalStack = []; // Array<{ modalId, openerElement, openerKey }>
+const importResultQueue = []; // Array<{ sourceSession, data, focusMeta }>
 
 function resolveModalFocusTarget(entry) {
   if (entry?.openerElement && entry.openerElement.isConnected) return entry.openerElement;
@@ -1139,20 +1135,28 @@ function resolveModalFocusTarget(entry) {
   return $("searchInput");
 }
 
+function syncModalAriaStack() {
+  for (let i = 0; i < openModalStack.length; i += 1) {
+    const el = $(openModalStack[i].modalId);
+    if (!el) continue;
+    const isTop = i === openModalStack.length - 1;
+    el.setAttribute("aria-hidden", isTop ? "false" : "true");
+    el.inert = !isTop;
+  }
+}
+
 function openModalDialog(modalId, initialFocusId, { openerElement = null, openerKey = "" } = {}) {
   const existingIdx = openModalStack.findIndex((m) => m.modalId === modalId);
   const capturedEl = openerElement || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
   if (existingIdx >= 0) {
-    const [existing] = openModalStack.splice(existingIdx, 1);
-    openModalStack.push(existing);
-  } else {
-    openModalStack.push({ modalId, openerElement: capturedEl, openerKey });
+    openModalStack.splice(existingIdx, 1);
   }
+  openModalStack.push({ modalId, openerElement: capturedEl, openerKey });
   const appEl = document.querySelector(".app");
   if (appEl) appEl.inert = true;
   const modal = $(modalId);
-  modal.setAttribute("aria-hidden", "false");
   modal.classList.add("open");
+  syncModalAriaStack();
   $(initialFocusId)?.focus();
 }
 
@@ -1160,9 +1164,16 @@ function closeModalDialog(modalId) {
   const modal = $(modalId);
   modal.classList.remove("open");
   modal.setAttribute("aria-hidden", "true");
+  modal.inert = false;
   const idx = openModalStack.findIndex((m) => m.modalId === modalId);
   const removed = idx >= 0 ? openModalStack.splice(idx, 1)[0] : null;
+  if (modalId === "importModal" && importResultQueue.length > 0) {
+    const next = importResultQueue.shift();
+    renderImportModalNow(next.sourceSession, next.data, next.focusMeta);
+    return;
+  }
   if (openModalStack.length > 0) {
+    syncModalAriaStack();
     const top = openModalStack[openModalStack.length - 1];
     $(top.modalId)?.querySelector("button:not([disabled])")?.focus();
   } else {
@@ -1172,7 +1183,7 @@ function closeModalDialog(modalId) {
   }
 }
 
-function showImportModal(sourceSession, data, focusMeta = {}) {
+function renderImportModalNow(sourceSession, data, focusMeta = {}) {
   lastImportResult = data;
   const warnText = Array.isArray(data.warnings) && data.warnings.length
     ? " Note: " + data.warnings.join(" ")
@@ -1181,6 +1192,14 @@ function showImportModal(sourceSession, data, focusMeta = {}) {
     "Imported " + data.summary.totalEvents + " events (" + data.summary.userMessages + " user, " + data.summary.assistantMessages + " assistant, " + data.summary.toolCalls + " tool calls) from " + sourceSession.sourceLabel + "." + warnText;
   $("importModalMeta").textContent = "Session ID: " + data.newSessionId + "\\nDeep Link: " + data.deepLink;
   openModalDialog("importModal", "importModalOpenBtn", focusMeta);
+}
+
+function showImportModal(sourceSession, data, focusMeta = {}) {
+  if ($("importModal").classList.contains("open")) {
+    importResultQueue.push({ sourceSession, data, focusMeta });
+    return;
+  }
+  renderImportModalNow(sourceSession, data, focusMeta);
 }
 
 async function runImport(key, overrideOpts = null) {
@@ -1230,6 +1249,7 @@ async function loadSessions({ force = false, append = false } = {}) {
     const sentinel = document.getElementById("loadMoreSentinel");
     if (sentinel) sentinel.innerHTML = '<span class="spinner"></span> Loading more sessions...';
   } else {
+    countsPollSeq += 1;
     state.loading = true;
     state.loadError = null;
     state.nextCursor = 0;
@@ -1483,7 +1503,7 @@ function promptDeleteSessions(list) {
   const deletable = list.filter(canDeleteSession);
   if (!deletable.length) {
     const hasNonDeletable = list.some((s) => s && s.deletable === false);
-    toast(hasNonDeletable ? "SQLite-backed sessions cannot be deleted from disk." : "Cannot delete the currently active session.", "err");
+    toast(hasNonDeletable ? "Selected sessions cannot be deleted from disk." : "Cannot delete the currently active session.", "err");
     return;
   }
   pendingDeleteSessions = deletable;

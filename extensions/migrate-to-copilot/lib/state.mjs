@@ -71,6 +71,10 @@ export async function loadImportState(statePath = getDefaultStatePath()) {
     }
 }
 
+function createLockToken() {
+    return `${process.pid}:${randomBytes(8).toString("hex")}`;
+}
+
 async function unlinkIfOwned(filePath, expectedToken) {
     try {
         const current = (await readFile(filePath, "utf8")).trim();
@@ -85,7 +89,7 @@ async function unlinkIfOwned(filePath, expectedToken) {
 async function tryReclaimStaleLock(lockPath) {
     // Ownership-safe recovery guard: write a unique owner token into .recover and check holder PID / token before unlinking.
     const recoverPath = `${lockPath}.recover`;
-    const recoverToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+    const recoverToken = createLockToken();
     let acquiredRecover = false;
     try {
         const recoverHandle = await open(recoverPath, "wx", 0o600);
@@ -147,7 +151,7 @@ async function tryReclaimStaleLock(lockPath) {
 
 async function acquireFileLock(lockPath) {
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
+    const ownerToken = createLockToken();
     await mkdir(dirname(lockPath), { recursive: true });
     while (true) {
         try {
@@ -157,17 +161,7 @@ async function acquireFileLock(lockPath) {
             } finally {
                 await handle.close();
             }
-            return async () => {
-                // Ownership-safe release: only unlink if this writer still owns the lock.
-                try {
-                    const current = (await readFile(lockPath, "utf8")).trim();
-                    if (current === ownerToken) {
-                        await unlink(lockPath);
-                    }
-                } catch {
-                    // Best-effort unlock.
-                }
-            };
+            return () => unlinkIfOwned(lockPath, ownerToken);
         } catch (err) {
             if (err?.code !== "EEXIST") throw err;
             if (Date.now() >= deadline) {

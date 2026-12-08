@@ -166,10 +166,6 @@ function formatPreviewItem(ev) {
     return null;
 }
 
-async function runSourceStreamer(session, opts, counters, emit, signal) {
-    return streamProviderEvents(session, opts, counters, emit, signal);
-}
-
 export async function convertSessionToImportEvents(session, options = {}) {
     const opts = {
         includeTools: options.includeTools !== false,
@@ -179,7 +175,7 @@ export async function convertSessionToImportEvents(session, options = {}) {
     };
     const counters = { skippedLines: 0, omittedImages: 0 };
     const rawEvents = [];
-    await runSourceStreamer(session, opts, counters, (ev) => rawEvents.push(ev));
+    await streamProviderEvents(session, opts, counters, (ev) => rawEvents.push(ev));
     const events = normalizeImportEvents(rawEvents, opts);
     return {
         events,
@@ -197,7 +193,7 @@ export async function previewSession(session, { maxItems = 60, signal } = {}) {
     const summary = { totalEvents: 0, userMessages: 0, assistantMessages: 0, toolCalls: 0 };
     const preview = [];
 
-    await runSourceStreamer(session, opts, counters, (ev) => {
+    await streamProviderEvents(session, opts, counters, (ev) => {
         summary.totalEvents += 1;
         if (ev.type === "user.message") summary.userMessages += 1;
         else if (ev.type === "assistant.message") summary.assistantMessages += 1;
