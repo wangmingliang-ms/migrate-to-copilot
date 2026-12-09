@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "migrate-to-copilot",
-  "description": "Browse, filter by workspace/provider, preview, migrate, and open Codex, Claude Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
+  "description": "Browse, filter by workspace or provider, preview, migrate, and open Codex, Claude Code, Cursor, Gemini CLI, Antigravity, Kiro, CodeBuddy, OpenCode, Cline, Roo Code, and Copilot CLI/ACP/VS Code/SDK sessions in GitHub Copilot.",
   "version": "1.0.0",
   "author": {
     "name": "Miller Wang",
@@ -16,13 +16,12 @@
     "session-import",
     "codex",
     "claude-code",
+    "cursor",
     "copilot-cli"
   ],
   "extensions": {
-    "com.github.awesome-copilot": {
-      "extensions": [
-        "./extensions/migrate-to-copilot"
-      ]
+    "com.github.copilot": {
+      "logo": "assets/preview.png"
     }
   }
 }

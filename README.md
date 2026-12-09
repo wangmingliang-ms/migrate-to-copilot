@@ -59,7 +59,7 @@ copilot plugin install wangmingliang-ms/migrate-to-copilot
 ## Running Tests
 
 ```bash
-node --test extensions/migrate-to-copilot/test/migrate-to-copilot.test.mjs
+node --test com.github.copilot/extensions/migrate-to-copilot/test/migrate-to-copilot.test.mjs
 ```
 
 ## License
