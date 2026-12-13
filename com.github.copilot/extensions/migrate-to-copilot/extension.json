@@ -5,6 +5,7 @@
     {
       "id": "migrate-to-copilot",
       "displayName": "Migrate to Copilot",
+      "icon": "icon.png",
       "description": "Browse, group, preview, migrate, and open Codex, Claude Code, and Copilot CLI/SDK sessions in GitHub Copilot.",
       "actions": [
         {

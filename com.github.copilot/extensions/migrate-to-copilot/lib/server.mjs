@@ -294,7 +294,7 @@ async function readJsonBody(req) {
     }
 }
 
-export async function startCanvasServer({ getSessions, getCounts, getPreview, getDeletePlan, importByKey, deleteByKey }) {
+export async function startCanvasServer({ getSessions, getCounts, getPreview, getDeletePlan, importByKey, deleteByKey, renameByKey }) {
     const token = randomBytes(32).toString("hex");
     const html = renderUiHtml(token);
     let expectedHost = "";
@@ -389,6 +389,12 @@ export async function startCanvasServer({ getSessions, getCounts, getPreview, ge
                 const key = url.searchParams.get("key") || "";
                 const filePath = url.searchParams.get("filePath") || "";
                 const payload = await getDeletePlan(key, { filePath });
+                sendJson(res, 200, payload);
+                return;
+            }
+            if (req.method === "POST" && url.pathname === "/api/rename-session" && typeof renameByKey === "function") {
+                const body = await readJsonBody(req);
+                const payload = await renameByKey(body.key, body.title, { filePath: body.filePath || "" });
                 sendJson(res, 200, payload);
                 return;
             }

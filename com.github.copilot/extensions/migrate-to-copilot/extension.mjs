@@ -3,9 +3,9 @@
 
 import { joinSession, createCanvas, CanvasError } from "@github/copilot-sdk/extension";
 import manifest from "./extension.json" with { type: "json" };
-import { assertSessionPathsInAllowedRoots, findSessionByKey, getSessionPage, getSourceCounts, listSessionsForAction, removeDeletedFromCatalog } from "./lib/discovery.mjs";
+import { assertSessionPathsInAllowedRoots, findSessionByKey, getSessionPage, getSourceCounts, listSessionsForAction, removeDeletedFromCatalog, updateCopilotWorkspaceYamlName } from "./lib/discovery.mjs";
 import { previewSession } from "./lib/converters.mjs";
-import { loadImportState } from "./lib/state.mjs";
+import { loadImportState, recordCustomTitle } from "./lib/state.mjs";
 import { deleteSessionFiles, startCanvasServer } from "./lib/server.mjs";
 
 const instances = new Map();
@@ -47,18 +47,23 @@ async function getImporter() {
 
 async function resolveTargetSession(key, { currentSessionId, filePath = "" }) {
     const state = await loadImportState();
-    const target = await findSessionByKey(key, { currentSessionId, filePath, imported: state.imported });
+    const target = await findSessionByKey(key, {
+        currentSessionId,
+        filePath,
+        imported: state.imported,
+        customTitles: state.customTitles,
+    });
     if (!target) {
         const err = new Error(`Session not found: ${key}`);
         err.statusCode = 404;
         throw err;
     }
-    return target;
+    return { target, state };
 }
 
 async function importSessionByKey(key, options, { currentSessionId, fallbackCwd, logSession, filePath = "" }) {
     return withSessionOpGuard(key, "import", async () => {
-        const target = await resolveTargetSession(key, { currentSessionId, filePath });
+        const { target } = await resolveTargetSession(key, { currentSessionId, filePath });
         const validatedTarget = await assertSessionPathsInAllowedRoots(target);
         const { importIntoNewSession } = await getImporter();
         return importIntoNewSession(validatedTarget, options, { fallbackCwd, logSession });
@@ -75,6 +80,7 @@ const actionHandlers = {
             limit,
             currentSessionId: getActiveSessionId(ctx),
             imported: state.imported,
+            customTitles: state.customTitles,
         });
         return {
             returned: result.sessions.length,
@@ -148,6 +154,7 @@ await joinSession({
                                 const page = await getSessionPage({
                                     ...params,
                                     imported: state.imported,
+                                    customTitles: state.customTitles,
                                     currentSessionId: activeSessionId,
                                 });
                                 return {
@@ -157,17 +164,30 @@ await joinSession({
                                 };
                             },
                             getPreview: async (key, { filePath = "", signal } = {}) => {
-                                const target = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
+                                const { target } = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
                                 const validatedTarget = await assertSessionPathsInAllowedRoots(target);
                                 return previewSession(validatedTarget, { maxItems: 60, signal });
                             },
                             getDeletePlan: async (key, { filePath = "" } = {}) => {
-                                const target = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
+                                const { target } = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
                                 return {
                                     key: target.key,
                                     deletable: target.deletable !== false && !target.isCurrent,
                                     paths: resolveSessionPathsList(target),
                                 };
+                            },
+                            renameByKey: async (key, rawTitle, { filePath = "" } = {}) => {
+                                const { target, state } = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
+                                const saved = await recordCustomTitle(target.key, rawTitle);
+                                const isNativeCopilot = typeof target.source === "string" && target.source.startsWith("copilot-");
+                                const copilotSessionId = isNativeCopilot
+                                    ? target.sessionId
+                                    : (state.imported?.[target.key]?.targetSessionId || "");
+                                let syncedToCopilot = false;
+                                if (copilotSessionId) {
+                                    syncedToCopilot = await updateCopilotWorkspaceYamlName(copilotSessionId, saved.title).catch(() => false);
+                                }
+                                return { ok: true, key: target.key, title: saved.title, syncedToCopilot };
                             },
                             importByKey: async (key, options, { filePath = "" } = {}) => {
                                 return importSessionByKey(key, options, {
@@ -179,7 +199,7 @@ await joinSession({
                             },
                             deleteByKey: async (key, { filePath = "", expectedPaths = null } = {}) => {
                                 return withSessionOpGuard(key, "delete", async () => {
-                                    const target = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
+                                    const { target } = await resolveTargetSession(key, { currentSessionId: activeSessionId, filePath });
                                     if (target.isCurrent) {
                                         const err = new Error("Cannot delete the currently active session.");
                                         err.statusCode = 400;

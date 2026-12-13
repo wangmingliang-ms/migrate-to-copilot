@@ -1,7 +1,9 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { open, readFile, rename, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { makeSessionKey } from "./state.mjs";
+import { getCopilotHome, isSafeSessionId, makeSessionKey } from "./state.mjs";
 import {
     ALL_SOURCES,
     getAllSessionRoots,
@@ -10,8 +12,10 @@ import {
     readCopilotLightMeta,
 } from "./providers/index.mjs";
 import {
+    cleanText,
     isNetworkPath,
     normalizeFsKey,
+    openReadOnlySqlite,
     resolveConfinedPath,
     resolveRealRoots,
     stripWindowsExtendedPrefix,
@@ -657,6 +661,137 @@ export async function paginateEntries(entries, hydrateFn, {
     };
 }
 
+const APP_TITLES_TTL_MS = 5_000;
+let appTitlesCache = { at: 0, dbPath: "", map: new Map() };
+
+async function loadCopilotAppTitles(force = false) {
+    const dbPath = join(getCopilotHome(), "data.db");
+    const now = Date.now();
+    if (!force && appTitlesCache.dbPath === dbPath && now - appTitlesCache.at < APP_TITLES_TTL_MS) {
+        return appTitlesCache.map;
+    }
+    const map = new Map();
+    if (existsSync(dbPath)) {
+        const realRoots = await resolveRealRoots([getCopilotHome()]);
+        const ok = await resolveConfinedPath(dbPath, realRoots, { kind: "file" });
+        if (ok) {
+            let db;
+            try {
+                db = await openReadOnlySqlite(ok.realPath, 1000);
+                if (db) {
+                    const rows = db.prepare("SELECT id, title, updated_at FROM sessions WHERE title IS NOT NULL AND title != ''").all();
+                    for (const row of rows) {
+                        if (typeof row.id !== "string" || typeof row.title !== "string") continue;
+                        const cleaned = cleanText(row.title, "");
+                        if (!cleaned || /^new session$/i.test(cleaned)) continue;
+                        map.set(row.id, {
+                            title: cleaned,
+                            updatedAtMs: row.updated_at ? (Date.parse(row.updated_at) || 0) : 0,
+                        });
+                    }
+                }
+            } catch {
+                // Optional: Copilot App data.db may not exist or be unavailable.
+            } finally {
+                try { db?.close(); } catch {}
+            }
+        }
+    }
+    appTitlesCache = { at: now, dbPath, map };
+    return map;
+}
+
+export function resolveSyncedTitle(session, { imported = {}, customTitles = {}, appTitles = null } = {}) {
+    if (!session) return session;
+    const isNativeCopilot = typeof session.source === "string" && session.source.startsWith("copilot-");
+    const linkedCopilotId = isNativeCopilot
+        ? session.sessionId
+        : (imported?.[session.key]?.targetSessionId || "");
+
+    const appEntry = linkedCopilotId && appTitles instanceof Map ? appTitles.get(linkedCopilotId) : null;
+    const customEntry = customTitles?.[session.key] || null;
+    const customMs = customEntry?.updatedAt ? (Date.parse(customEntry.updatedAt) || 0) : 0;
+
+    // If renamed in GitHub Copilot App more recently than any local rename (or no local rename exists), adopt Copilot App's title.
+    if (appEntry?.title && (!customEntry?.title || appEntry.updatedAtMs > customMs)) {
+        return appEntry.title === session.title ? session : { ...session, title: appEntry.title, titleSyncedFromCopilot: true };
+    }
+    if (customEntry?.title) {
+        return customEntry.title === session.title ? session : { ...session, title: customEntry.title };
+    }
+    return session;
+}
+
+function formatYamlScalar(value) {
+    const safe = String(value).replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+    if (/^[A-Za-z0-9 _.-]+$/.test(safe) && !/^(true|false|null|yes|no|~)$/i.test(safe)) {
+        return safe;
+    }
+    return JSON.stringify(safe);
+}
+
+/**
+ * Update `name:` in `$COPILOT_HOME/session-state/<sessionId>/workspace.yaml` so Copilot CLI,
+ * VS Code, ACP, and future Copilot App adoptions reflect the renamed title.
+ */
+export async function updateCopilotWorkspaceYamlName(sessionId, newTitle, { sessionStateRoot = join(getCopilotHome(), "session-state") } = {}) {
+    if (!isSafeSessionId(sessionId) || typeof newTitle !== "string" || !newTitle.trim()) return false;
+    const realRoots = await resolveRealRoots([sessionStateRoot]);
+    if (!realRoots.length) return false;
+    const yamlPath = join(sessionStateRoot, sessionId, "workspace.yaml");
+    const ok = await resolveConfinedPath(yamlPath, realRoots, { kind: "file" });
+    if (!ok) return false;
+
+    const raw = await readFile(ok.realPath, "utf8");
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+    const lines = raw.split(/\r?\n/);
+    const encoded = `name: ${formatYamlScalar(newTitle)}`;
+    const out = [];
+    let replaced = false;
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (!replaced && /^name\s*:/.test(line)) {
+            out.push(encoded);
+            replaced = true;
+            // Skip indented block scalar continuation lines (e.g., `name: |-`).
+            const val = line.slice(line.indexOf(":") + 1).trim();
+            if (val === "|-" || val === "|" || val === ">-" || val === ">") {
+                while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || lines[i + 1] === "")) {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    if (!replaced) {
+        if (out.length && out[out.length - 1] === "") out.splice(out.length - 1, 0, encoded);
+        else out.push(encoded);
+    }
+
+    const tmpPath = `${ok.realPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    const handle = await open(tmpPath, "wx", 0o600);
+    try {
+        await handle.writeFile(out.join(eol), "utf8");
+    } finally {
+        await handle.close();
+    }
+    try {
+        await rename(tmpPath, ok.realPath);
+    } catch (err) {
+        await unlink(tmpPath).catch(() => {});
+        throw err;
+    }
+
+    // Evict stale hydrated cache entries for this Copilot session so next read sees the updated workspace.yaml.
+    for (const [ck, val] of hydratedCache.entries()) {
+        if (val && val.sessionId === sessionId && typeof val.source === "string" && val.source.startsWith("copilot-")) {
+            hydratedCache.delete(ck);
+        }
+    }
+    return true;
+}
+
 export async function getSessionPage({
     cursor = 0,
     snapshotId = 0,
@@ -667,6 +802,7 @@ export async function getSessionPage({
     hideCopilotApp = true,
     hideImported = false,
     imported = {},
+    customTitles = {},
     currentSessionId = "",
     force = false,
 } = {}) {
@@ -682,9 +818,16 @@ export async function getSessionPage({
         };
     }
     const useSnapshot = cursor > 0 && !force ? snapshotId : 0;
-    const snap = await getCatalog(force, useSnapshot, imported);
+    const [snap, appTitles] = await Promise.all([
+        getCatalog(force, useSnapshot, imported),
+        loadCopilotAppTitles(force),
+    ]);
     const cs = snap.countsState;
-    const page = await paginateEntries(snap.entries, hydrateEntry, {
+    const hydrateWithSyncedTitle = async (entry) => {
+        const s = await hydrateEntry(entry);
+        return s ? resolveSyncedTitle(s, { imported, customTitles, appTitles }) : null;
+    };
+    const page = await paginateEntries(snap.entries, hydrateWithSyncedTitle, {
         cursor,
         limit,
         source,
@@ -840,10 +983,14 @@ export async function findSessionInEntries(entries, hydrateFn, key, { currentSes
     return null;
 }
 
-export async function findSessionByKey(key, { currentSessionId = "", filePath = "", imported = {} } = {}) {
-    const snap = await getCatalog(false, 0, imported);
-    const found = await findSessionInEntries(snap.entries, hydrateEntry, key, { currentSessionId, filePath });
-    if (!found) return null;
+export async function findSessionByKey(key, { currentSessionId = "", filePath = "", imported = {}, customTitles = {} } = {}) {
+    const [snap, appTitles] = await Promise.all([
+        getCatalog(false, 0, imported),
+        loadCopilotAppTitles(false),
+    ]);
+    const rawFound = await findSessionInEntries(snap.entries, hydrateEntry, key, { currentSessionId, filePath });
+    if (!rawFound) return null;
+    const found = resolveSyncedTitle(rawFound, { imported, customTitles, appTitles });
     if (found.source === "codex") {
         const rolloutPaths = await findRolloutPathsForSession(found, imported);
         if (rolloutPaths.length > 1) found.rolloutPaths = rolloutPaths;
@@ -851,11 +998,18 @@ export async function findSessionByKey(key, { currentSessionId = "", filePath = 
     return found;
 }
 
-export async function listSessionsForAction({ source = "all", limit = 50, currentSessionId = "", imported = {} } = {}) {
+export async function listSessionsForAction({ source = "all", limit = 50, currentSessionId = "", imported = {}, customTitles = {} } = {}) {
     const pageLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
-    const snap = await getCatalog(false, 0, imported);
+    const [snap, appTitles] = await Promise.all([
+        getCatalog(false, 0, imported),
+        loadCopilotAppTitles(false),
+    ]);
     const cs = snap.countsState;
-    const page = await paginateEntries(snap.entries, hydrateEntry, {
+    const hydrateWithSyncedTitle = async (entry) => {
+        const s = await hydrateEntry(entry);
+        return s ? resolveSyncedTitle(s, { imported, customTitles, appTitles }) : null;
+    };
+    const page = await paginateEntries(snap.entries, hydrateWithSyncedTitle, {
         cursor: 0,
         limit: pageLimit,
         source,

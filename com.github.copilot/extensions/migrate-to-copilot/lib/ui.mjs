@@ -428,7 +428,10 @@ export function renderUiHtml(apiToken = "") {
           <h2 class="detail-title" id="detailTitle">Session Preview</h2>
           <div style="display:flex;gap:6px;flex-wrap:wrap" id="detailBadges"></div>
         </div>
-        <button class="btn-icon" id="closeDetailBtn" title="Close preview">✕</button>
+        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
+          <button class="btn-icon" id="detailRenameBtn" title="Rename session">✎</button>
+          <button class="btn-icon" id="closeDetailBtn" title="Close preview">✕</button>
+        </div>
       </div>
       <div class="import-banner">
         <div class="import-banner-top">
@@ -453,6 +456,7 @@ export function renderUiHtml(apiToken = "") {
   <button class="ctx-item" data-act="import">Import into New Session</button>
   <button class="ctx-item" data-act="import-text">Import Text Only (New Session)</button>
   <button class="ctx-item" data-act="preview">Preview Conversation</button>
+  <button class="ctx-item" data-act="rename">Rename Session…</button>
   <div class="ctx-sep"></div>
   <button class="ctx-item" data-act="copy-id">Copy Session ID</button>
   <button class="ctx-item" data-act="copy-path">Copy File Path</button>
@@ -469,6 +473,18 @@ export function renderUiHtml(apiToken = "") {
     <div class="modal-actions">
       <button class="btn" id="deleteModalCancelBtn" type="button">Cancel</button>
       <button class="btn btn-danger" id="deleteModalConfirmBtn" type="button">Delete Permanently</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="renameModal" role="dialog" aria-modal="true" aria-labelledby="renameModalTitle" aria-hidden="true">
+  <div class="modal">
+    <h3 id="renameModalTitle">Rename Session</h3>
+    <div id="renameModalDesc" style="font-size:12px;color:var(--fg-muted)">Updates the display title and syncs workspace.yaml for Copilot sessions.</div>
+    <input type="text" id="renameModalInput" class="search" style="width:100%;max-width:none" maxlength="140" placeholder="Enter new session title…" />
+    <div class="modal-actions">
+      <button class="btn" id="renameModalCancelBtn" type="button">Cancel</button>
+      <button class="btn btn-primary" id="renameModalSaveBtn" type="button">Save</button>
     </div>
   </div>
 </div>
@@ -1795,9 +1811,68 @@ window.addEventListener("keydown", (e) => {
     filterPopover.classList.remove("open");
     if (topModalEntry) {
       if (topModalEntry.modalId === "deleteModal") pendingDeleteSessions = [];
+      if (topModalEntry.modalId === "renameModal") pendingRenameSession = null;
       closeModalDialog(topModalEntry.modalId);
     }
   }
+});
+
+let pendingRenameSession = null;
+
+function promptRenameSession(s) {
+  if (!s) return;
+  pendingRenameSession = s;
+  const input = $("renameModalInput");
+  input.value = s.title || "";
+  $("renameModalSaveBtn").disabled = false;
+  $("renameModalSaveBtn").textContent = "Save";
+  openModalDialog("renameModal", "renameModalInput", { openerKey: s.key });
+  input.select();
+}
+
+async function submitRenameSession() {
+  const s = pendingRenameSession;
+  if (!s) return;
+  const newTitle = $("renameModalInput").value.trim();
+  if (!newTitle) {
+    toast("Title cannot be empty.", "err");
+    $("renameModalInput").focus();
+    return;
+  }
+  $("renameModalSaveBtn").disabled = true;
+  $("renameModalSaveBtn").textContent = "Saving…";
+  try {
+    const res = await apiFetch("/api/rename-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: s.key, title: newTitle, filePath: s.filePath }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Rename failed");
+    const target = state.sessions.find((x) => x.key === s.key);
+    if (target) target.title = data.title;
+    if (state.imported[s.key]) state.imported[s.key].title = data.title;
+    patchRowDom(s.key);
+    if (state.selectedKey === s.key) $("detailTitle").textContent = data.title;
+    pendingRenameSession = null;
+    closeModalDialog("renameModal");
+    toast(data.syncedToCopilot ? "Session renamed and synced to Copilot." : "Session renamed.", "ok");
+  } catch (err) {
+    $("renameModalSaveBtn").disabled = false;
+    $("renameModalSaveBtn").textContent = "Save";
+    toast("Rename failed: " + (err?.message || "Unknown error"), "err");
+  }
+}
+
+$("detailRenameBtn").addEventListener("click", () => {
+  const s = state.sessions.find((x) => x.key === state.selectedKey);
+  if (s) promptRenameSession(s);
+});
+$("renameModalCancelBtn").addEventListener("click", () => { pendingRenameSession = null; closeModalDialog("renameModal"); });
+$("renameModal").addEventListener("click", (e) => { if (e.target === $("renameModal")) { pendingRenameSession = null; closeModalDialog("renameModal"); } });
+$("renameModalSaveBtn").addEventListener("click", submitRenameSession);
+$("renameModalInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); submitRenameSession(); }
 });
 
 ctxMenu.addEventListener("click", (e) => {
@@ -1813,6 +1888,7 @@ ctxMenu.addEventListener("click", (e) => {
   } else if (act === "import") runImport(s.key);
   else if (act === "import-text") runImport(s.key, { includeTools: false, includeImages: false });
   else if (act === "preview") openPreview(s.key);
+  else if (act === "rename") promptRenameSession(s);
   else if (act === "copy-id") copyText(s.sessionId, "Copied Session ID");
   else if (act === "copy-path") copyText(s.filePath, "Copied File Path");
   else if (act === "reveal-file") revealFile(s.filePath);

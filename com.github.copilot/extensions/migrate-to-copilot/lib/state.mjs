@@ -52,7 +52,18 @@ function parseStateJson(rawText) {
         const clean = sanitizeRecord(v);
         if (clean) imported[k] = clean;
     }
-    return { version: 1, imported };
+    const customTitles = {};
+    if (parsed.customTitles && typeof parsed.customTitles === "object") {
+        for (const [k, v] of Object.entries(parsed.customTitles)) {
+            if (v && typeof v === "object" && typeof v.title === "string" && v.title.trim()) {
+                customTitles[k] = {
+                    title: v.title.trim().slice(0, 140),
+                    updatedAt: typeof v.updatedAt === "string" ? v.updatedAt : "",
+                };
+            }
+        }
+    }
+    return { version: 1, imported, customTitles };
 }
 
 export async function loadImportState(statePath = getDefaultStatePath()) {
@@ -61,11 +72,12 @@ export async function loadImportState(statePath = getDefaultStatePath()) {
         return parseStateJson(raw);
     } catch (err) {
         if (err?.code === "ENOENT") {
-            return { version: 1, imported: {} };
+            return { version: 1, imported: {}, customTitles: {} };
         }
         return {
             version: 1,
             imported: {},
+            customTitles: {},
             stateError: `Could not read import state (${err?.message || String(err)})`,
         };
     }
@@ -208,7 +220,7 @@ export async function recordImport(
                 state = parseStateJson(raw);
             } catch (err) {
                 if (err?.code === "ENOENT") {
-                    state = { version: 1, imported: {} };
+                    state = { version: 1, imported: {}, customTitles: {} };
                 } else {
                     throw new Error(`Refusing to overwrite unreadable state file: ${err?.message || String(err)}`);
                 }
@@ -225,6 +237,44 @@ export async function recordImport(
             state.imported[key] = record;
             await atomicWriteJson(statePath, state);
             return record;
+        } finally {
+            await release();
+        }
+    };
+
+    const next = inProcessQueue.then(run, run);
+    inProcessQueue = next.catch(() => {});
+    return next;
+}
+
+export async function recordCustomTitle(key, rawTitle, statePath = getDefaultStatePath()) {
+    const cleaned = typeof rawTitle === "string" ? rawTitle.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim().slice(0, 140) : "";
+    if (!key || typeof key !== "string" || !cleaned) {
+        const err = new Error("Session key and non-empty title are required.");
+        err.statusCode = 400;
+        throw err;
+    }
+    const run = async () => {
+        const release = await acquireFileLock(`${statePath}.lock`);
+        try {
+            let state;
+            try {
+                const raw = await readFile(statePath, "utf8");
+                state = parseStateJson(raw);
+            } catch (err) {
+                if (err?.code === "ENOENT") {
+                    state = { version: 1, imported: {}, customTitles: {} };
+                } else {
+                    throw new Error(`Refusing to overwrite unreadable state file: ${err?.message || String(err)}`);
+                }
+            }
+            const entry = { title: cleaned, updatedAt: new Date().toISOString() };
+            state.customTitles[key] = entry;
+            if (state.imported[key]) {
+                state.imported[key] = { ...state.imported[key], title: cleaned };
+            }
+            await atomicWriteJson(statePath, state);
+            return entry;
         } finally {
             await release();
         }

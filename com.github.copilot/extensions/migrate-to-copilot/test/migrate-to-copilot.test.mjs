@@ -5,8 +5,8 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { paginateEntries, findSessionInEntries, resolveCanonicalWorkspace } from "../lib/discovery.mjs";
-import { loadImportState, recordImport, isSafeSessionId } from "../lib/state.mjs";
+import { paginateEntries, findSessionInEntries, resolveCanonicalWorkspace, resolveSyncedTitle, updateCopilotWorkspaceYamlName } from "../lib/discovery.mjs";
+import { loadImportState, recordImport, recordCustomTitle, isSafeSessionId } from "../lib/state.mjs";
 import { convertSessionToImportEvents, previewSession } from "../lib/converters.mjs";
 import { startCanvasServer, deleteSessionFiles } from "../lib/server.mjs";
 import { renderUiHtml } from "../lib/ui.mjs";
@@ -569,4 +569,37 @@ test("renderUiHtml includes accessible modal dialogs, session checkbox labels, a
     assert.ok(html.includes('id="optMultiSelect"'), "View menu should expose opt-in Multi-select mode toggle");
     assert.ok(html.includes('multiSelectMode: false'), "Multi-select mode must be off by default");
     assert.ok(html.includes('if (state.multiSelectMode && row'), "Row click should only select in multi-select mode");
+    assert.ok(html.includes('id="renameModal"'), "UI should include accessible rename dialog");
+});
+
+test("resolveSyncedTitle adopts newer Copilot App titles and updateCopilotWorkspaceYamlName updates YAML cleanly", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const dir = await mkdtemp(join(tmpdir(), "mtc-rename-"));
+    try {
+        const statePath = join(dir, "state.json");
+        const saved = await recordCustomTitle("codex:s1", "Local Custom Title", statePath);
+        const loaded = await loadImportState(statePath);
+        assert.equal(loaded.customTitles["codex:s1"]?.title, "Local Custom Title");
+
+        const imported = { "codex:s1": { source: "codex", sessionId: "s1", targetSessionId: "cop-99", title: "Old" } };
+        const olderApp = new Map([["cop-99", { title: "Older App Title", updatedAtMs: Date.parse(saved.updatedAt) - 10_000 }]]);
+        const newerApp = new Map([["cop-99", { title: "Renamed in Copilot App", updatedAtMs: Date.parse(saved.updatedAt) + 10_000 }]]);
+
+        const baseSession = { key: "codex:s1", source: "codex", sessionId: "s1", title: "Raw Title" };
+        assert.equal(resolveSyncedTitle(baseSession, { imported, customTitles: loaded.customTitles, appTitles: olderApp }).title, "Local Custom Title");
+        assert.equal(resolveSyncedTitle(baseSession, { imported, customTitles: loaded.customTitles, appTitles: newerApp }).title, "Renamed in Copilot App");
+
+        // updateCopilotWorkspaceYamlName replaces block-scalar `name: |-` while preserving other fields
+        const stateRoot = join(dir, "session-state");
+        const sessDir = join(stateRoot, "cop-99");
+        await mkdir(sessDir, { recursive: true });
+        await writeFile(join(sessDir, "workspace.yaml"), "id: cop-99\nname: |-\n  Old multiline\n  title\ncwd: /repo\n");
+        const ok = await updateCopilotWorkspaceYamlName("cop-99", "Clean Title: v2", { sessionStateRoot: stateRoot });
+        assert.equal(ok, true);
+        const updatedYaml = await readFile(join(sessDir, "workspace.yaml"), "utf8");
+        assert.equal(parseSimpleYaml(updatedYaml).name, "Clean Title: v2");
+        assert.equal(parseSimpleYaml(updatedYaml).cwd, "/repo");
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
 });
