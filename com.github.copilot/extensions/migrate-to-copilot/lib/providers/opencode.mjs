@@ -58,6 +58,13 @@ export function getDeletePlan() {
     };
 }
 
+// OpenCode V2 (0.0.0-dev-*) oturumlari session_v2 tablosuna tasindi; eski kurulumda yalniz session var.
+// Kolonlar (id, directory, title, time_created, time_updated, time_archived) iki tabloda da ayni.
+function sessionTable(db) {
+    const names = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session','session_v2')").all().map((r) => r.name);
+    return names.includes("session_v2") ? "session_v2" : "session";
+}
+
 async function indexSqlite(dbPath = getOpenCodeDbPath()) {
     if (!dbPath) return [];
     const realRoots = await resolveRealRoots([dirname(resolve(dbPath))]);
@@ -70,7 +77,7 @@ async function indexSqlite(dbPath = getOpenCodeDbPath()) {
     try {
         db = await openReadOnlySqlite(canonicalDbPath);
         if (!db) return [];
-        const rows = db.prepare("SELECT id, directory, title, time_created, time_updated, time_archived FROM session WHERE time_archived IS NULL").all();
+        const rows = db.prepare(`SELECT id, directory, title, time_created, time_updated, time_archived FROM ${sessionTable(db)} WHERE time_archived IS NULL`).all();
         for (const row of rows) {
             const mtimeMs = Number(row.time_updated) || Number(row.time_created) || Date.now();
             out.push({
@@ -234,6 +241,30 @@ export async function streamEvents(session, _options, counters, emit, signal) {
         const db = await openReadOnlySqlite(session.filePath);
         if (!db) throw new Error("node:sqlite is unavailable in this Node.js runtime.");
         try {
+            // V2: mesajlar session_message/session_part'ta; eski semada message/part.
+            if (db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='session_message'").get().n > 0) {
+                const v2Rows = db.prepare("SELECT id, type, data FROM session_message WHERE session_id = ? AND type IN ('user','assistant') ORDER BY seq ASC, id ASC").all(session.sessionId);
+                const v2PartStmt = db.prepare("SELECT type, call_id, data FROM session_part WHERE message_id = ? AND type IN ('text','tool') ORDER BY ordinal ASC");
+                for (const mr of v2Rows) {
+                    if (signal?.aborted) break;
+                    let d;
+                    try { d = JSON.parse(mr.data); } catch { if (counters) counters.skippedLines += 1; continue; }
+                    if (!d || typeof d !== "object" || Array.isArray(d)) { if (counters) counters.skippedLines += 1; continue; }
+                    const parts = [];
+                    for (const pr of v2PartStmt.all(mr.id)) {
+                        let p;
+                        try { p = JSON.parse(pr.data); } catch { if (counters) counters.skippedLines += 1; continue; }
+                        if (!p || typeof p !== "object" || Array.isArray(p)) { if (counters) counters.skippedLines += 1; continue; }
+                        if (pr.type === "text" && typeof p.text === "string") parts.push({ type: "text", text: p.text });
+                        else if (pr.type === "tool") parts.push({ type: "tool", callID: pr.call_id || p.id, tool: p.name || "opencode_tool", state: { ...(p.state?.input !== undefined ? { input: p.state.input } : {}), ...(p.state?.content !== undefined ? { output: p.state.content } : {}), ...(p.state?.status ? { status: p.state.status } : {}), ...(p.state?.status === "error" && p.state?.content ? { error: p.state.content } : {}) } });
+                    }
+                    // Kullanici metni session_message.data.text'te tutulur; asistan metni session_part'ta.
+                    if (mr.type === "user" && typeof d.text === "string" && d.text && !parts.some((p) => p.type === "text")) parts.unshift({ type: "text", text: d.text });
+                    // model alani SDK semasinda string; V2'de {id,providerID,variant} nesnesi gelir.
+                    emitOpenCodeMessage(mr.id, { role: mr.type, modelID: typeof d.model === "string" ? d.model : d.model?.id }, parts, emit);
+                }
+                return;
+            }
             const msgRows = db.prepare("SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC").all(session.sessionId);
             const partStmt = db.prepare("SELECT data FROM part WHERE message_id = ? ORDER BY time_created ASC, id ASC");
             for (const mr of msgRows) {
